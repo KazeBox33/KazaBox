@@ -50,3 +50,7 @@ class MLXOps:
             *args, scale=q.shape[-1] ** -0.5, mask="causal" if q.shape[0] > 1 else None
         )
         return out[0].transpose(1, 0, 2)
+
+    def paged(self, q, layer, state, end):
+        k, v = state.dense(layer, end)
+        return self.attention(q, k, v)
