@@ -28,12 +28,18 @@ class Qwen3:
         trace: list[mx.array] | None = None,
         cache_only: bool = False,
     ) -> mx.array | None:
-        s, op = self.shape, self.ops
+        s = self.shape
         length = len(tokens)
         if not 1 <= length <= s.limit:
             raise ValueError("Input must be non-empty and fit the model context")
         if any(type(t) is not int or not 0 <= t < s.vocab for t in tokens):
             raise ValueError("Token outside vocabulary")
+        return self._forward_ids(mx.array(tokens, dtype=mx.int32), state, trace, cache_only)
+
+    def _forward_ids(self, ids, state, trace=None, cache_only=False):
+        """Only accepts CPU-validated prompts or the previous on-device argmax."""
+        s, op = self.shape, self.ops
+        length = ids.size
         if cache_only and state is None:
             raise ValueError("Cache-only prefill requires a session")
         position = 0
@@ -41,7 +47,7 @@ class Qwen3:
             state.check(s, length)
             position = state.length
 
-        x = op.embed(mx.array(tokens, dtype=mx.int32), self.weights.embedding)
+        x = op.embed(ids, self.weights.embedding)
         if trace is not None:
             trace.append(x)
         for index, block in enumerate(self.weights.blocks):

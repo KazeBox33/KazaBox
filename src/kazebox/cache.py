@@ -77,8 +77,12 @@ class SessionState:
         rows = self.pages[logical // PAGE_SIZE] * PAGE_SIZE + logical % PAGE_SIZE
         return layer.keys[rows], layer.values[rows]
 
-    def evaluate(self):
-        mx.eval([tensor for layer in self.layers for tensor in (layer.keys, layer.values)])
+    def evaluate(self, *outputs):
+        # Initial dense attention doesn't consume the scattered writes. Force them
+        # before returning a token, rather than charging that work to the next step.
+        mx.eval(
+            *outputs, [tensor for layer in self.layers for tensor in (layer.keys, layer.values)]
+        )
 
     def close(self):
         self.layers.clear()

@@ -80,3 +80,35 @@ def test_early_stop_and_exception_close_the_cache(mini):
 def test_invalid_request(mini, prompt, limit, chunk):
     with pytest.raises(ValueError):
         generate(mini, prompt, limit, chunk_size=chunk)
+
+
+@pytest.mark.parametrize("limit", [1, 2, 3, 11])
+@pytest.mark.parametrize("eos_index", [None, 0, 1, 2, 5])
+def test_pipeline_only_streams_through_first_eos(mini, limit, eos_index):
+    class Scripted:
+        shape = mini.shape
+
+        def select(self, state):
+            i = state.length
+            state.length += 1
+            assert state.length <= state.capacity
+            self.session = state
+            index = self.shape.eos if i == eos_index else i
+            return (mx.arange(self.shape.vocab) == index).astype(mx.float32)
+
+        def forward(self, part, *, state):
+            return self.select(state)
+
+        def _forward_ids(self, ids, state):
+            assert ids.shape == (1,)
+            return self.select(state)
+
+    model = Scripted()
+    emitted = []
+    result = generate(model, [7], limit, on_token=emitted.append)
+    stopped = eos_index is not None and eos_index < limit
+    assert emitted == list(range(eos_index if stopped else limit))
+    assert result.tokens == tuple(emitted + ([255] if stopped else []))
+    assert result.finish_reason == ("eos" if stopped else "length")
+    assert len(result.intervals) == len(result.tokens) - 1
+    assert model.session.closed

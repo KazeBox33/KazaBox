@@ -7,6 +7,8 @@ from pathlib import Path
 from tokenizers.decoders import DecodeStream
 
 from kazebox import snapshot
+from kazebox.backends.metal import MetalOps
+from kazebox.backends.mlx import MLXOps
 from kazebox.engine import generate
 from kazebox.models.qwen3 import Qwen3
 
@@ -28,7 +30,10 @@ def main():
     run = actions.add_parser("run", help="Stream a greedy response")
     run.add_argument("prompt", help="Text for one user turn")
     run.add_argument("--max-tokens", type=int, default=128)
-    run.add_argument("--chunk-size", type=int, help="Maximum prompt tokens per forward")
+    run.add_argument("--backend", choices=["metal", "mlx"], default="metal")
+    run.add_argument(
+        "--chunk-size", type=int, help="Maximum prompt tokens per forward (default 2048)"
+    )
     run.add_argument("--raw", action="store_true", help="Do not apply the chat template")
     run.add_argument("--stats", action="store_true", help="Print generation metrics to stderr")
     check = actions.add_parser(
@@ -47,7 +52,7 @@ def main():
             return
         tokenizer = snapshot.tokenizer(directory)
         ids = encode(tokenizer, args.prompt, raw=args.raw)
-        model = Qwen3.load(directory)
+        model = Qwen3.load(directory, MetalOps() if args.backend == "metal" else MLXOps())
         decoder = DecodeStream(skip_special_tokens=True)
 
         def emit(token):
@@ -56,7 +61,7 @@ def main():
                 print(text, end="", flush=True)
 
         result = generate(model, ids, args.max_tokens, chunk_size=args.chunk_size, on_token=emit)
-        print()
+        print(flush=True)
         if args.stats:
             speed = f"{result.decode_tps:.2f} tok/s" if result.decode_tps else "n/a"
             print(
