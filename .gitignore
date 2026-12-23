@@ -1,0 +1,37 @@
+# Local models, checkpoints and measurement artifacts
+/artifacts/
+/runs/
+/results/
+/weights/
+/models/
+/.cache/
+*.safetensors
+*.gguf
+*.bin
+*.npy
+*.npz
+*.jsonl
+*.trace
+*.log
+
+# Python, native builds and editor state
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage*
+htmlcov/
+build/
+dist/
+*.dylib
+*.so
+*.metallib
+*.air
+*.o
+.DS_Store
+.idea/
+.vscode/
+.env
+.env.*
