@@ -59,6 +59,8 @@ def test_quantized_linear(ops, rows, channels, width, expected):
     weight = (random_bf(channels, width) * (width**-0.5)).astype(mx.bfloat16)
     w = W4(*mx.quantize(weight, group_size=128, bits=4))
     y = ops.linear(x, w)
+    if rows >= 128 and channels % 64 == 0 and ops.use_w4:
+        expected = "gemm_g128"
     assert ops.calls == {expected: 1}
     assert_close(y, MLXOps().linear(x, w), 0.04, 0.003)
 

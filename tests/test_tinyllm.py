@@ -81,7 +81,7 @@ def test_generation_enters_native_bindings(monkeypatch, mini):
     monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", forbidden)
     monkeypatch.setattr(mx, "quantized_matmul", forbidden)
     monkeypatch.setattr(TinyKvPagedCache, "gather_dense", forbidden)
-    model = Qwen3(mini.weights)
+    model = Qwen3(mini.weights, MetalOps(mode="metal-base"))
     generate(model, list(range(129)), 2, stop_on_eos=False)
     # Prefill crosses a page. Both K and V are written twice, then once for decode.
     n = mini.shape.layers

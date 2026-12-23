@@ -5,7 +5,7 @@ import math
 
 import mlx.core as mx
 
-from kazebox.extensions import tiny_llm_ext
+from kazebox.extensions import prefill, tiny_llm_ext
 
 _NO_ATTENTION_MASK = mx.zeros((1,), dtype=mx.float32)
 DENSE_PREFILL_MIN_QUERY = 9
@@ -72,6 +72,8 @@ def paged_attention(
     page_size: int,
     scale: float | None = None,
     mask: mx.array | str | None = None,
+    *,
+    use_mpp: bool = False,
 ) -> mx.array:
     """Read paged K/V directly through the request-local block table."""
     if query.ndim != 4:
@@ -139,8 +141,22 @@ def paged_attention(
                 raise ValueError("unused block_table entries must be -1")
         if 0 < context_len < length:
             raise ValueError("an active context must be at least as long as the query")
-    # 上面都是检查的
     factor = dim**-0.5 if scale is None else float(scale)
+    if use_mpp:
+        if not prefill.SUPPORTED or batch != 1 or mask != "causal" or factor != dim**-0.5:
+            raise ValueError("MPP prefill requires one causal request and standard scaling on M5")
+        if context_values[0] == 0:
+            return mx.zeros_like(query)
+        # The native fast path can read Q in its original [L,H,D] layout and
+        # write the same layout for out_proj. No dense KV gather or Q copy.
+        out = prefill.paged(
+            mx.contiguous(query[0].transpose(1, 0, 2)),
+            mx.contiguous(key_pages),
+            mx.contiguous(value_pages),
+            mx.contiguous(block_table),
+            context_values[0],
+        )
+        return out.transpose(1, 0, 2)[None]
     q = mx.contiguous(query.reshape(batch * query_heads, length, dim))  # 调整 shape
     result = tiny_llm_ext.paged_attention(
         q,

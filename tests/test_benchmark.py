@@ -38,6 +38,7 @@ def test_summary_uses_medians_and_pooled_percentiles():
     assert result["runs"] == 3
     assert result["ttft_ms"] == 3 and result["peak_gib"] == 90
     assert result["itl_p95_ms"] == 95 and result["itl_samples"] == 300
+    assert result["total_ms"] == 5053
     assert result["rss_peak_gib"] == 91
     assert "matches_mlx_lm" not in result
     assert result["stable_tokens"]
@@ -48,8 +49,29 @@ def test_summary_uses_medians_and_pooled_percentiles():
     custom, native, tiny = summarize([*rows, official, original])
     assert custom["matches_tinyllm"] and not custom["matches_mlx_lm"]
     assert not native["matches_tinyllm"] and tiny["matches_tinyllm"]
+    baseline = rows[0] | {"backend": "metal-base"}
+    custom, native, _ = summarize([*rows, official, baseline])
+    assert custom["matches_metal_base"] and not native["matches_metal_base"]
     rows[1]["output_sha256"] = "different"
     assert not summarize(rows)[0]["stable_tokens"]
+
+
+def test_projection_replay_uses_each_layers_real_input(mini):
+    from benchmarks.prefill import PROJECTIONS, capture, measure
+    from kazebox.extensions.prefill import SUPPORTED
+
+    inputs = capture(mini.weights, list(range(129)), (0, 1))
+    assert tuple(inputs) == PROJECTIONS
+    for name, pairs in inputs.items():
+        for (x, w), block in zip(pairs, mini.weights.blocks, strict=True):
+            assert w is getattr(block, name)
+            assert x.shape == (129, w.packed.shape[1] * 8)
+    if SUPPORTED:
+        results = measure(inputs, 3)
+        assert tuple(results) == (*PROJECTIONS, "combined")
+        for result in results.values():
+            assert set(result["median_ms"]) == {"metal-base", "metal-w4", "mlx"}
+            assert all(len(times) == 3 for times in result["samples_ms"].values())
 
 
 def test_workloads_have_repeatable_lengths():

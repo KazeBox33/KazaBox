@@ -20,6 +20,7 @@ from kazebox.engine import Generation, generate
 from kazebox.models.qwen3 import Qwen3
 
 BACKENDS = ("metal", "mlx", "mlx-lm")
+PREFILL_CONTROLS = ("metal-base", "metal-w4")
 
 
 def fixed_input(tokenizer, length: int) -> list[int]:
@@ -107,11 +108,12 @@ def worker(args):
         model = reference_model(directory)
         run = native_generate
     else:
-        ops = MLXOps()
-        if args.backend == "metal":
+        if args.backend == "mlx":
+            ops = MLXOps()
+        else:
             from kazebox.backends.metal import MetalOps
 
-            ops = MetalOps()
+            ops = MetalOps(mode=args.backend)
 
         load_start = perf_counter()
         model = Qwen3.load(directory, ops)
@@ -127,7 +129,8 @@ def worker(args):
     first = run(model, ids, min(8, args.tokens))
     mx.synchronize()
     mx.reset_peak_memory()
-    if args.backend == "metal":
+    metal = args.backend.startswith("metal")
+    if metal:
         model.ops.calls.clear()
     result = run(model, ids, args.tokens)
     mx.synchronize()
@@ -148,7 +151,7 @@ def worker(args):
         "itls_ms": [s * 1000 for s in result.intervals],
         "peak_gib": mx.get_peak_memory() / 2**30,
         "rss_peak_gib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**30,
-        "kernel_calls": dict(model.ops.calls) if args.backend == "metal" else {},
+        "kernel_calls": dict(model.ops.calls) if metal else {},
     }
     print(json.dumps(row, allow_nan=False))
 
@@ -162,6 +165,8 @@ def summarize(rows):
         summary = {"backend": backend, "input_tokens": length, "runs": len(group)}
         for field in ("load_ms", "first_ttft_ms", "ttft_ms", "prompt_tps", "decode_tps", "tpot_ms"):
             summary[field] = statistics.median(r[field] for r in group)
+        # Preserve the correlation between TTFT and decode time within each request.
+        summary["total_ms"] = statistics.median(r["ttft_ms"] + sum(r["itls_ms"]) for r in group)
         for field in ("peak_gib", "rss_peak_gib"):
             summary[field] = max(r[field] for r in group)
         values = sorted(t for row in group for t in row["itls_ms"])
@@ -169,7 +174,11 @@ def summarize(rows):
         summary["itl_p95_ms"] = values[(len(values) * 95 + 99) // 100 - 1]
         outputs = {r["output_sha256"] for r in group}
         summary["stable_tokens"] = len(outputs) == 1
-        for reference, key in (("mlx-lm", "matches_mlx_lm"), ("tinyllm", "matches_tinyllm")):
+        for reference, key in (
+            ("mlx-lm", "matches_mlx_lm"),
+            ("tinyllm", "matches_tinyllm"),
+            ("metal-base", "matches_metal_base"),
+        ):
             if (reference, length) in groups:
                 expected = {r["output_sha256"] for r in groups[reference, length]}
                 summary[key] = len(outputs) == 1 and outputs == expected
@@ -183,7 +192,12 @@ def main():
     parser.add_argument("--lengths", type=int, nargs="+", default=[512, 2048])
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--rounds", type=int, default=3)
-    parser.add_argument("--backend", choices=(*BACKENDS, "tinyllm", "all"), default="all")
+    parser.add_argument(
+        "--backend", choices=(*BACKENDS, *PREFILL_CONTROLS, "tinyllm", "all"), default="all"
+    )
+    parser.add_argument(
+        "--ablate", action="store_true", help="Add original and W4-only Metal prefill controls"
+    )
     parser.add_argument("--tinyllm", type=Path, help="Also run this trusted TinyLLM checkout")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--output", type=Path, help="Save raw measurements outside version control")
@@ -213,12 +227,16 @@ def main():
     directory = snapshot.resolve(args.model)
     snapshot.verify(directory)
     backends = BACKENDS if args.backend == "all" else (args.backend,)
+    if args.ablate:
+        if args.backend != "all":
+            parser.error("--ablate requires --backend all")
+        backends = (*PREFILL_CONTROLS, *backends)
     if args.tinyllm:
         from benchmarks.parity import compare_sources
 
         compare_sources(args.tinyllm)
         if args.backend == "all":
-            backends = (*BACKENDS, "tinyllm")
+            backends = (*backends, "tinyllm")
     report = {
         "model": snapshot.REPO,
         "revision": snapshot.REVISION,
@@ -254,12 +272,18 @@ def main():
                 if backend == "tinyllm":
                     cmd.extend(["--tinyllm", str(args.tinyllm)])
                 row = json.loads(subprocess.check_output(cmd, text=True))
+                if args.ablate and backend.startswith("metal") and length >= 128:
+                    calls = row["kernel_calls"]
+                    if bool(calls.get("gemm_g128")) != (backend != "metal-base"):
+                        raise RuntimeError(f"Unexpected W4 dispatch for {backend}: {calls}")
+                    if bool(calls.get("paged_mpp")) != (backend == "metal"):
+                        raise RuntimeError(f"Unexpected attention dispatch for {backend}: {calls}")
                 if inputs.setdefault(length, row["input_sha256"]) != row["input_sha256"]:
                     raise RuntimeError("Inputs differ between backends")
                 row["round"] = index + 1
                 report["rows"].append(row)
                 print(
-                    f"{index + 1}/{args.rounds} {backend:6} {length}: "
+                    f"{index + 1}/{args.rounds} {backend:10} {length}: "
                     f"TTFT {row['ttft_ms']:.1f} ms, decode {row['decode_tps']:.2f} tok/s, "
                     f"peak {row['peak_gib']:.3f} GiB",
                     flush=True,
@@ -267,6 +291,9 @@ def main():
     after = swap_pages()
     report["system_swap_pages"] = {key: after[key] - before[key] for key in before}
     report["summary"] = summarize(report["rows"])
+    for row in report["summary"]:
+        if args.ablate and row["backend"] == "metal-w4" and not row["matches_metal_base"]:
+            raise RuntimeError(f"W4-only output differs from original at {row['input_tokens']}")
     print(json.dumps(report["summary"], indent=2))
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

@@ -13,7 +13,7 @@ from kazebox.backends.attention import (
     scaled_dot_product_attention_grouped,
 )
 from kazebox.backends.quantize import quantized_matmul, quantized_matvec_custom
-from kazebox.extensions import tiny_llm_ext
+from kazebox.extensions import prefill, tiny_llm_ext
 from kazebox.models.weights import BITS, GROUP, W4
 from kazebox.paged_kv_cache import PagedKvMetadata
 
@@ -29,12 +29,16 @@ def _heads(x):
 
 
 class MetalOps:
-    name = "metal"
     uses_paged_cache = True
 
-    def __init__(self):
+    def __init__(self, *, mode="metal"):
         if not mx.metal.is_available() or mx.default_device() != mx.gpu:
             raise RuntimeError("Metal backend requires an active Apple GPU")
+        if mode not in ("metal", "metal-base", "metal-w4"):
+            raise ValueError(f"Unknown Metal backend: {mode}")
+        self.name = mode
+        self.use_w4 = prefill.SUPPORTED and mode != "metal-base"
+        self.use_mpp = prefill.SUPPORTED and mode == "metal"
         # Count requested operations, not GPU completions. MLX evaluates lazily.
         self.calls = Counter()
 
@@ -51,9 +55,17 @@ class MetalOps:
 
     def linear(self, x, w: W4):
         args = (w.scales, w.biases, GROUP, BITS, x, w.packed)
-        if prod(x.shape[:-1]) <= 8:
+        rows = prod(x.shape[:-1])
+        if rows <= 8:
             self.calls["gemv"] += 1
             return quantized_matvec_custom(*args, transpose_b=True)
+        if self.use_w4 and rows >= 128 and x.dtype == mx.bfloat16 and w.packed.shape[0] % 64 == 0:
+            self.calls["gemm_g128"] += 1
+            flat = mx.contiguous(x.reshape(rows, x.shape[-1]))
+            out = prefill.w4(
+                flat, mx.contiguous(w.packed), mx.contiguous(w.scales), mx.contiguous(w.biases)
+            )
+            return out.reshape(*x.shape[:-1], -1)
         self.calls["gemm"] += 1
         return quantized_matmul(*args, transpose_b=True, use_simdgroup=True)
 
@@ -102,7 +114,21 @@ class MetalOps:
     def paged(self, q, metadata: PagedKvMetadata):
         """Week 3: prefill and decode read the same physical page pool."""
         length = q.shape[0]
-        path = "paged_decode" if length == 1 else "paged_prefill" if length <= 8 else "paged_mma"
+        fast = (
+            self.use_mpp
+            and length >= 128
+            and q.dtype == mx.bfloat16
+            and q.shape[-1] == 128
+            and metadata.page_size == 128
+            and isinstance(metadata.mask, str)
+            and metadata.mask == "causal"
+        )
+        if length == 1:
+            path = "paged_decode"
+        elif length <= 8:
+            path = "paged_prefill"
+        else:
+            path = "paged_mpp" if fast else "paged_mma"
         self.calls[path] += 1
         out = paged_attention(
             _heads(q),
@@ -113,5 +139,6 @@ class MetalOps:
             metadata.page_size,
             scale=q.shape[-1] ** -0.5,
             mask=metadata.mask,
+            use_mpp=fast,
         )
         return out[0].transpose(1, 0, 2)

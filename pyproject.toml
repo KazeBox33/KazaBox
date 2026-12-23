@@ -41,6 +41,9 @@ cache-keys = [
     { file = "src/kazebox/extensions/CMakeLists.txt" },
     { file = "src/kazebox/extensions/bindings.cpp" },
     { file = "src/kazebox/extensions/src/*" },
+    { file = "src/kazebox/extensions/prefill/CMakeLists.txt" },
+    { file = "src/kazebox/extensions/prefill/*.cpp" },
+    { file = "src/kazebox/extensions/prefill/*.metal" },
 ]
 
 [tool.pytest.ini_options]

@@ -53,7 +53,7 @@ def fingerprint(x):
     return [list(x.shape), hashlib.sha256(raw.tobytes()).hexdigest()]
 
 
-def worker(source, directory, engine):
+def worker(source, directory, engine, backend):
     import mlx.core as mx
 
     from benchmarks.reference import CASES, reference_model
@@ -78,12 +78,15 @@ def worker(source, directory, engine):
         model.embedding.as_linear = head
         model.layers_inner = [record(layer) for layer in model.layers_inner]
     else:
+        from kazebox.backends.metal import MetalOps
         from kazebox.engine import generate, greedy_token
         from kazebox.extensions import tiny_llm_ext
         from kazebox.models.qwen3 import Qwen3
 
         check_extension(tiny_llm_ext, NATIVE)
-        model = Qwen3.load(directory)
+        model = Qwen3.load(directory, MetalOps(mode=backend))
+        if backend == "metal-w4" and not model.ops.use_w4:
+            raise RuntimeError("The W4 parity run requires the M5 prefill kernel")
 
     tokenizer = snapshot.tokenizer(directory)
     workloads = [(name, [ids], 8) for name, (_, ids) in CASES.items()]
@@ -98,6 +101,8 @@ def worker(source, directory, engine):
     for name, chunks, count in workloads:
         trace.clear()
         tokens, logits = [], []
+        if engine == "kazebox":
+            model.ops.calls.clear()
         with ExitStack() as stack:
             if engine == "tinyllm":
                 cache = model.create_kv_cache()
@@ -130,6 +135,10 @@ def worker(source, directory, engine):
                 "tokens": tokens,
             }
         if engine == "kazebox":
+            large = sum(len(chunk) >= 128 for chunk in chunks)
+            expected = large * 7 * model.shape.layers if backend == "metal-w4" else 0
+            if model.ops.calls["gemm_g128"] != expected or model.ops.calls["paged_mpp"]:
+                raise AssertionError(f"Unexpected dispatch on {name}: {model.ops.calls}")
             streamed = []
             result = generate(
                 model,
@@ -151,11 +160,17 @@ def main():
     )
     parser.add_argument("--model", type=Path)
     parser.add_argument("--sources-only", action="store_true")
+    parser.add_argument(
+        "--backend",
+        choices=("metal-base", "metal-w4"),
+        default="metal-base",
+        help="Compare the original native path or only the W4 optimization bit for bit",
+    )
     parser.add_argument("--worker", choices=("tinyllm", "kazebox"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     root = args.tinyllm.expanduser().resolve()
     if args.worker:
-        worker(root, args.model, args.worker)
+        worker(root, args.model, args.worker, args.backend)
         return
     compare_sources(root)
     if args.sources_only:
@@ -173,6 +188,8 @@ def main():
         str(root),
         "--model",
         str(directory),
+        "--backend",
+        args.backend,
         "--worker",
     ]
     # Both libraries register the same MLX name. Never compare them in one process.

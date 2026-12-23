@@ -29,7 +29,9 @@ def main():
     run = actions.add_parser("run", help="Stream a greedy response")
     run.add_argument("prompt", help="Text for one user turn")
     run.add_argument("--max-tokens", type=int, default=128)
-    run.add_argument("--backend", choices=["metal", "mlx"], default="metal")
+    run.add_argument(
+        "--backend", choices=["metal", "metal-base", "metal-w4", "mlx"], default="metal"
+    )
     run.add_argument(
         "--chunk-size", type=int, help="Maximum prompt tokens per forward (default 2048)"
     )
@@ -51,7 +53,13 @@ def main():
             return
         tokenizer = snapshot.tokenizer(directory)
         ids = encode(tokenizer, args.prompt, raw=args.raw)
-        model = Qwen3.load(directory, MLXOps() if args.backend == "mlx" else None)
+        if args.backend == "mlx":
+            ops = MLXOps()
+        else:
+            from kazebox.backends.metal import MetalOps
+
+            ops = MetalOps(mode=args.backend)
+        model = Qwen3.load(directory, ops)
         decoder = DecodeStream(skip_special_tokens=True)
 
         def emit(token):
