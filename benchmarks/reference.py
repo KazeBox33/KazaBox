@@ -32,12 +32,6 @@ def reference_model(directory):
     return model
 
 
-def last_logits(model, tokens, cache):
-    # Avoid allocating [prompt length, vocabulary] on long benchmark requests.
-    hidden = model.model(tokens, cache=cache)
-    return model.model.embed_tokens.as_linear(hidden[:, -1:])
-
-
 def capture(directory: Path) -> dict[str, np.ndarray]:
     snapshot.verify(directory)
     tokenizer = snapshot.tokenizer(directory)
