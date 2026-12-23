@@ -17,6 +17,7 @@ if constexpr (THREADS > 32) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     sum = simd_sum(lane < THREADS / 32 ? partials[lane] : 0.0f);
 }
-const float factor = metal::rsqrt(sum / float(WIDTH) + epsilon[0]);
+// The fast reciprocal square root can round a normalized channel to the other BF16 bin.
+const float factor = metal::precise::rsqrt(sum / float(WIDTH) + epsilon[0]);
 const bfloat4 weight = reinterpret_cast<const device bfloat4*>(scale)[tid];
 *reinterpret_cast<device bfloat4*>(out + base) = bfloat4(values * factor) * weight;

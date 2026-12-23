@@ -84,6 +84,14 @@ def test_rms(ops, width):
     assert_close(ops.rms(x, scale, 1e-6), MLXOps().rms(x, scale, 1e-6), 0.04, 1e-4)
 
 
+def test_rms_rounding_at_bf16_boundary(ops):
+    # Includes a value that rounded to -1.25 rather than -1.2421875 with fast rsqrt.
+    mx.random.seed(2026)
+    x = random_bf(8192, 128)
+    scale = mx.ones(128, dtype=mx.bfloat16)
+    assert_close(ops.rms(x, scale, 1e-6), MLXOps().rms(x, scale, 1e-6), 0, 0)
+
+
 @pytest.mark.parametrize("offset,heads", [(0, 32), (31, 8), (2048, 8), (65000, 8)])
 def test_rope(ops, offset, heads):
     x = random_bf(17, heads, 128)
