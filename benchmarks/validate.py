@@ -95,7 +95,7 @@ def check_decode(model, record, name):
 
 def check_context(model, tokenizer, length):
     ids = fixed_input(tokenizer, length)
-    reference = Qwen3(model.weights)
+    reference = Qwen3(model.weights, MLXOps())
     steps = 4
     scores = np.array(model.forward(ids).astype(mx.float32))
     with (
@@ -198,6 +198,7 @@ def isolated_ops(name, metal):
         # MLXOps.paged calls self.attention; keep dense-only swaps out of decode.
         ops.paged = reference.paged
         setattr(ops, name, getattr(metal, name))
+        ops.uses_paged_cache = name == "paged"
     return ops
 
 
@@ -236,7 +237,7 @@ def main():
     with np.load(args.reference, allow_pickle=False) as record:
         if json.loads(record["metadata"].item())["sha256"] != snapshot.SHA256:
             raise ValueError("Reference uses another checkpoint")
-        base = Qwen3.load(directory)
+        base = Qwen3.load(directory, MLXOps())
         tokenization = snapshot.tokenizer(directory)
         official = reference_model(directory) if args.rollout else None
         for backend in ("mlx", "metal"):

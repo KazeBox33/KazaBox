@@ -7,7 +7,6 @@ from pathlib import Path
 from tokenizers.decoders import DecodeStream
 
 from kazebox import snapshot
-from kazebox.backends.metal import MetalOps
 from kazebox.backends.mlx import MLXOps
 from kazebox.engine import generate
 from kazebox.models.qwen3 import Qwen3
@@ -52,7 +51,7 @@ def main():
             return
         tokenizer = snapshot.tokenizer(directory)
         ids = encode(tokenizer, args.prompt, raw=args.raw)
-        model = Qwen3.load(directory, MetalOps() if args.backend == "metal" else MLXOps())
+        model = Qwen3.load(directory, MLXOps() if args.backend == "mlx" else None)
         decoder = DecodeStream(skip_special_tokens=True)
 
         def emit(token):

@@ -15,7 +15,6 @@ from time import perf_counter
 import mlx.core as mx
 
 from kazebox import snapshot
-from kazebox.backends.metal import MetalOps
 from kazebox.backends.mlx import MLXOps
 from kazebox.engine import Generation, generate
 from kazebox.models.qwen3 import Qwen3
@@ -54,6 +53,27 @@ def native_generate(model, ids, count):
     return Generation.from_times(tokens, "length", start, times)
 
 
+def tinyllm_generate(model, ids, count):
+    """Week 3 simple_generate_with_kv_cache, without printing or EOS stopping."""
+    tokens, times = [], []
+    start = perf_counter()
+    y = mx.array(ids, dtype=mx.int32)
+    cache = model.create_kv_cache()
+    offset = 0
+    try:
+        for _ in range(count):
+            scores = model(y[None], offset, cache, logits_to_keep=1)[:, -1, :]
+            offset += y.size
+            logprobs = scores - mx.logsumexp(scores, keepdims=True)
+            y = mx.argmax(logprobs, axis=-1).astype(mx.int32)
+            tokens.append(y.item())
+            times.append(perf_counter())
+    finally:
+        for layer in cache:
+            layer.release()
+    return Generation.from_times(tokens, "length", start, times)
+
+
 def digest(ids):
     return hashlib.sha256(json.dumps(list(ids), separators=(",", ":")).encode()).hexdigest()
 
@@ -72,15 +92,29 @@ def swap_pages():
 def worker(args):
     directory = snapshot.resolve(args.model)
     tokenizer = snapshot.tokenizer(directory)
-    if args.backend == "mlx-lm":
+    if args.backend == "tinyllm":
+        from benchmarks.parity import original_model_class
+        from benchmarks.reference import reference_model
+
+        week3 = original_model_class(args.tinyllm)
+        load_start = perf_counter()
+        model = week3(reference_model(directory))
+        run = tinyllm_generate
+    elif args.backend == "mlx-lm":
         from benchmarks.reference import reference_model
 
         load_start = perf_counter()
         model = reference_model(directory)
         run = native_generate
     else:
+        ops = MLXOps()
+        if args.backend == "metal":
+            from kazebox.backends.metal import MetalOps
+
+            ops = MetalOps()
+
         load_start = perf_counter()
-        model = Qwen3.load(directory, MetalOps() if args.backend == "metal" else MLXOps())
+        model = Qwen3.load(directory, ops)
 
         def run(model, ids, count):
             return generate(model, ids, count, stop_on_eos=False)
@@ -135,9 +169,10 @@ def summarize(rows):
         summary["itl_p95_ms"] = values[(len(values) * 95 + 99) // 100 - 1]
         outputs = {r["output_sha256"] for r in group}
         summary["stable_tokens"] = len(outputs) == 1
-        if ("mlx-lm", length) in groups:
-            official = {r["output_sha256"] for r in groups["mlx-lm", length]}
-            summary["matches_mlx_lm"] = len(outputs) == 1 and outputs == official
+        for reference, key in (("mlx-lm", "matches_mlx_lm"), ("tinyllm", "matches_tinyllm")):
+            if (reference, length) in groups:
+                expected = {r["output_sha256"] for r in groups[reference, length]}
+                summary[key] = len(outputs) == 1 and outputs == expected
         output.append(summary)
     return output
 
@@ -148,7 +183,8 @@ def main():
     parser.add_argument("--lengths", type=int, nargs="+", default=[512, 2048])
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--rounds", type=int, default=3)
-    parser.add_argument("--backend", choices=(*BACKENDS, "all"), default="all")
+    parser.add_argument("--backend", choices=(*BACKENDS, "tinyllm", "all"), default="all")
+    parser.add_argument("--tinyllm", type=Path, help="Also run this trusted TinyLLM checkout")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--output", type=Path, help="Save raw measurements outside version control")
     args = parser.parse_args()
@@ -159,6 +195,12 @@ def main():
         or max(args.lengths) + args.tokens > 65536
     ):
         parser.error("Require positive rounds, >=32 input, >=2 output, total <=65536")
+    if args.backend == "tinyllm" and not args.tinyllm:
+        parser.error("--backend tinyllm requires --tinyllm PATH")
+    if args.tinyllm:
+        args.tinyllm = args.tinyllm.expanduser().resolve()
+        if args.backend not in ("tinyllm", "all"):
+            parser.error("--tinyllm requires --backend all or tinyllm")
     if args.worker:
         if len(args.lengths) != 1 or args.backend == "all":
             parser.error("A worker requires one length and one backend")
@@ -171,6 +213,12 @@ def main():
     directory = snapshot.resolve(args.model)
     snapshot.verify(directory)
     backends = BACKENDS if args.backend == "all" else (args.backend,)
+    if args.tinyllm:
+        from benchmarks.parity import compare_sources
+
+        compare_sources(args.tinyllm)
+        if args.backend == "all":
+            backends = (*BACKENDS, "tinyllm")
     report = {
         "model": snapshot.REPO,
         "revision": snapshot.REVISION,
@@ -190,6 +238,7 @@ def main():
             for backend in backends[pivot:] + backends[:pivot]:
                 cmd = [
                     sys.executable,
+                    "-B",
                     "-m",
                     "benchmarks.run",
                     "--worker",
@@ -202,6 +251,8 @@ def main():
                     "--lengths",
                     str(length),
                 ]
+                if backend == "tinyllm":
+                    cmd.extend(["--tinyllm", str(args.tinyllm)])
                 row = json.loads(subprocess.check_output(cmd, text=True))
                 if inputs.setdefault(length, row["input_sha256"]) != row["input_sha256"]:
                     raise RuntimeError("Inputs differ between backends")

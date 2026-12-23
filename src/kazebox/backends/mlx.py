@@ -14,6 +14,7 @@ def swiglu(gate, up):
 
 class MLXOps:
     name = "mlx"
+    uses_paged_cache = False
 
     def embed(self, tokens, w: W4):
         return mx.dequantize(

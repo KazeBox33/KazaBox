@@ -5,11 +5,11 @@
 
 **P1 已实现：** 在 Apple Silicon 上，用一份 Qwen3-4B W4/G128 权重，对比自研 Metal、同一模型的 MLX 算子和官方 MLX-LM 生成循环。支持单请求流式输出、贪心解码、分块预填充、按页寻址的 KV 缓存和 EOS 停止。
 
-运行时自己读取权重、执行 36 层前向、维护请求与采样。MLX 提供张量、内存、调度、残差加法、索引和 argmax 等基础运算；自研算子通过 `mx.fast.metal_kernel` 编译。**mlx-lm 仅用于开发对照**，无需安装 TinyLLM。
+**默认运行我们在 TinyLLM 写的原生算子。** Python 经 nanobind 调用 C++ MLX Primitive，再由 C++ 调度预编译的 Metal 内核。原版 16 个绑定、构建与算子文件原样保留，Qwen3 默认使用 Week 3 分页 KV。KazeBox 自己负责权重读取、模型组装、会话和命令行。无需安装 TinyLLM，`mlx-lm` 仅用于开发对照。
 
 ## 在 Mac 上运行
 
-验证环境：Apple M5、macOS 26.5.2、Python 3.12、MLX 0.32.4。Metal 矩阵乘使用 Metal 4 的 Metal Performance Primitives（MPP）。其他设备尚未验证，不支持 CUDA 或 CPU 部署。
+验证环境：Apple M5、macOS 26.5.2、Python 3.12、MLX 0.32.4。源码构建需要 `uv`、CMake ≥ 3.27、Xcode 和 Metal Toolchain（`xcrun -f metal` 可用）。`uv sync` 会编译原生扩展。其他设备尚未验证，不支持 CUDA 或 CPU 部署。
 
 ```bash
 git clone https://github.com/KazeBox33/KazaBox.git
@@ -39,11 +39,11 @@ uv run --locked kazebox run "def add(a, b):" --raw --max-tokens 32 --backend mlx
 | --- | --- | --- |
 | P1-T1 | [快照](src/kazebox/snapshot.py)、[参考录制](benchmarks/reference.py) | 固定权重、分词器、输入、隐藏状态与逐步 logits |
 | P1-T2 | [权重映射](src/kazebox/models/weights.py)、[前向](src/kazebox/models/qwen3.py) | 从词嵌入到共享词表投影，逐层比较 |
-| P1-T3 | [生成循环](src/kazebox/engine.py)、[分页缓存](src/kazebox/cache.py) | prefill、decode、页表和请求释放 |
-| P1-T4 | [算子分派](src/kazebox/backends/metal.py)、[Metal 源码](src/kazebox/backends/kernels/) | 量化乘、归一化、RoPE、SwiGLU 与注意力 |
-| P1-T5 | [数值校验](benchmarks/validate.py)、[整机对照](benchmarks/run.py) | 分开看正确性、首 token、解码速度和内存峰值 |
+| P1-T3 | [生成循环](src/kazebox/engine.py)、[会话](src/kazebox/cache.py)、[分页缓存](src/kazebox/paged_kv_cache.py) | prefill、decode、页表和请求释放 |
+| P1-T4 | [算子分派](src/kazebox/backends/metal.py)、[C++ 绑定](src/kazebox/extensions/bindings.cpp)、[原生实现](src/kazebox/extensions/src/) | 量化乘、归一化、RoPE、SwiGLU 与注意力 |
+| P1-T5 | [TinyLLM 对齐](benchmarks/parity.py)、[数值校验](benchmarks/validate.py)、[整机对照](benchmarks/run.py) | 分开看正确性、首 token、解码速度和内存峰值 |
 
-详细说明：[架构和线程分工](docs/architecture.md) · [测试和复现方法](docs/validation.md)
+详细说明：[从 Python 追到 TinyLLM 内核](docs/tinyllm.md) · [架构和线程分工](docs/architecture.md) · [实测结果与复现](docs/validation.md)
 
 ## 验证
 
@@ -66,4 +66,4 @@ uv run --locked python -m benchmarks.run --rounds 6 --output artifacts/benchmark
 
 上述阶段尚未实现。P1 不提供跨请求前缀复用、服务端并发调度或工具执行。
 
-设计参考：[TinyLLM](https://github.com/skyzh/tiny-llm)、[MLX](https://github.com/ml-explore/mlx)、[MLX-LM](https://github.com/ml-explore/mlx-lm)。[模型文件](https://huggingface.co/Qwen/Qwen3-4B-MLX-4bit)由使用者按上游许可单独获取。
+源码来源与许可：[TinyLLM](https://github.com/skyzh/tiny-llm) 学习分支（[Apache-2.0](LICENSES/TinyLLM-Apache-2.0.txt)）、[MLX](https://github.com/ml-explore/mlx) 扩展示例（[MIT](LICENSES/MLX-MIT.txt)）。[MLX-LM](https://github.com/ml-explore/mlx-lm) 用于对照。[模型文件](https://huggingface.co/Qwen/Qwen3-4B-MLX-4bit)由使用者按上游许可单独获取。

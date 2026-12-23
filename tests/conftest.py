@@ -3,6 +3,7 @@ import json
 import mlx.core as mx
 import pytest
 
+from kazebox.backends.mlx import MLXOps
 from kazebox.models.qwen3 import Qwen3
 
 
@@ -61,4 +62,4 @@ def mini_dir(tmp_path_factory):
 
 @pytest.fixture(scope="session")
 def mini(mini_dir):
-    return Qwen3.load(mini_dir)
+    return Qwen3.load(mini_dir, MLXOps())

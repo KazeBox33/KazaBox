@@ -8,7 +8,7 @@ from kazebox.engine import generate
 def test_paging_crosses_boundaries(mini):
     ids = list(range(79))
     ref = mini.forward(ids).astype(mx.float32)
-    with SessionState(mini.shape, 79, page_order=[2, 0, 1]) as state:
+    with SessionState(mini.shape, 79, page_size=32, page_order=[2, 0, 1]) as state:
         for start, end in [(0, 31), (31, 66), (66, 78), (78, 79)]:
             last = mini.forward(ids[start:end], state=state)
             mx.eval(last)
@@ -23,7 +23,7 @@ def test_paging_crosses_boundaries(mini):
 
 
 def test_only_valid_pages_visible(mini):
-    with SessionState(mini.shape, 64, page_order=[1, 0]) as state:
+    with SessionState(mini.shape, 64, page_size=32, page_order=[1, 0]) as state:
         steps = mx.arange(47).astype(mx.bfloat16)
         k = mx.broadcast_to(steps[:, None, None], (47, 1, 128))
         buf = state.write(0, k, -k)
@@ -37,7 +37,7 @@ def test_only_valid_pages_visible(mini):
 @pytest.mark.parametrize("order", [[1], [0, 0], [2, 0], [-1, 0], [False, 1]])
 def test_bad_page_map(mini, order):
     with pytest.raises(ValueError, match="permutation"):
-        SessionState(mini.shape, 64, page_order=order)
+        SessionState(mini.shape, 64, page_size=32, page_order=order)
 
 
 def test_no_cache_leakage_and_chunked_prefill(mini):
@@ -55,6 +55,7 @@ def test_no_cache_leakage_and_chunked_prefill(mini):
 def test_early_stop_and_exception_close_the_cache(mini):
     class Stopper:
         shape = mini.shape
+        create_kv_cache = mini.create_kv_cache
 
         def forward(self, part, *, state, cache_only=False):
             self.received = state
@@ -84,12 +85,14 @@ def test_invalid_request(mini, prompt, limit, chunk):
 
 @pytest.mark.parametrize("limit", [1, 2, 3, 11])
 @pytest.mark.parametrize("eos_index", [None, 0, 1, 2, 5])
-def test_pipeline_only_streams_through_first_eos(mini, limit, eos_index):
+def test_serial_generation_stops_before_issuing_another_decode(mini, limit, eos_index):
     class Scripted:
         shape = mini.shape
+        create_kv_cache = mini.create_kv_cache
 
         def select(self, state):
             i = state.length
+            self.steps = i + 1
             state.length += 1
             assert state.length <= state.capacity
             self.session = state
@@ -110,5 +113,6 @@ def test_pipeline_only_streams_through_first_eos(mini, limit, eos_index):
     assert emitted == list(range(eos_index if stopped else limit))
     assert result.tokens == tuple(emitted + ([255] if stopped else []))
     assert result.finish_reason == ("eos" if stopped else "length")
+    assert model.steps == len(result.tokens)
     assert len(result.intervals) == len(result.tokens) - 1
     assert model.session.closed

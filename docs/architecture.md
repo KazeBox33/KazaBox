@@ -1,6 +1,6 @@
 # P1：一个请求怎样生成下一个 token
 
-这一阶段只处理一个请求。模型内部用 token 维代替长度为 1 的 batch 维，注意力张量是 `[L, H, D]`。模型只依赖算子接口；框架对照和正式路径共享模型结构与缓存逻辑。
+这一阶段一次生成一个请求。模型内部省略长度为 1 的 batch 维，投影后的注意力张量是 `[L, H, D]`。正式路径和 MLX 对照共享模型结构与生成循环，分别维护 KV 存储。
 
 ```text
 prompt -> tokenizer -> generate -> SessionState
@@ -39,38 +39,40 @@ w[i] = scale * code[i] + bias
 sum(x[i] * w[i]) = scale * sum(x[i] * code[i]) + bias * sum(x[i])
 ```
 
-- [embedding.metal](../src/kazebox/backends/kernels/embedding.metal)：一个线程读取选中行的一组 8 个码，只解出本次要用的词向量。
-- [gemv.metal](../src/kazebox/backends/kernels/gemv.metal)：一个 SIMD 组负责 4 个输出通道，每个 lane 每次取 16 个输入值，复用于 4 行权重，再用 `simd_sum` 合并。短输入按行并行。
-- [gemm.metal](../src/kazebox/backends/kernels/gemm.metal)：128 个线程协作处理 32、64 或 128 个 token 与 64 个输出通道。每次只在共享内存展开 64 × 64 的 BF16 权重块，交给 MPP 做乘加。连续的 8 个 token 块尽可能复用同一组权重，不足一组保持原顺序。
+[quantized_matmul.cpp](../src/kazebox/extensions/src/quantized_matmul.cpp) 根据矩阵形状选择 [Metal 内核](../src/kazebox/extensions/src/quantized_matmul.metal)。用源码里的记号，输入 `[M,N]`，输出 `[M,K]`。M 是本次投影的行数，不是已缓存的长度。
 
-矩阵乘以 BF16 tile 为中间表示，矩阵向量乘在 FP32 中累加仿射校正。两者的舍入顺序不同，因此分块、解码与整段重算不要求逐位相同。
+- 词嵌入：一个线程负责一个 token 的一个特征，用列号定位打包字与其中的 4-bit 码。
+- `1 ≤ M ≤ 8`：BF16 走 x4 GEMV。一个线程组有两个 SIMD，每个 SIMD 负责同一行的 4 个输出通道。每个 lane 每轮读取 16 个输入值，把位权的倒数先乘到输入上，复用于四路 `dot_masked_halfword`；`simd_sum` 归约后由 lane 0 写回。
+- `M > 8`：在 Apple10 GPU 家族、已编译 NAX 内核、K 能被 64 整除时，128 线程协作，每轮展开 `64 × 64` 权重块，4 个 SIMD 用 Metal 4 MPP 乘加。输出块分别为 `32/64/128 × 64`，按 `M ≤ 32`、`M ≤ 64`、更长选择。其余 BF16 形状走原版 [CooperativeBlockMMA](../src/kazebox/extensions/src/cooperative_matrix.h) 的 `32 × 32` 分块路径。
+
+所以即使提示很长，最后一个位置的词表投影仍然走 GEMV。同一段文本分块后若 M 改变，舍入顺序也可能变化。
 
 ## 其余算子如何分工
 
-- [rms.metal](../src/kazebox/backends/kernels/rms.metal)：一组线程处理一行，每线程保留 4 个值。先在 SIMD 内归约平方和，再用共享内存合并各组。用 `precise::rsqrt` 计算缩放系数，避免快速近似把临界值舍入到相邻的 BF16 值。
-- [rope.metal](../src/kazebox/backends/kernels/rope.metal)：一线程旋转同一头的第 i 和 i+64 个通道。分块时位置加上历史长度。
-- [swiglu.metal](../src/kazebox/backends/kernels/swiglu.metal)：四通道并行，从较小的 sigmoid 尾部恢复结果，再乘 gate 和 up。保留 BF16 的舍入位置。
+见 [week2_kernels.cpp](../src/kazebox/extensions/src/week2_kernels.cpp) 和 [week2_kernels.metal](../src/kazebox/extensions/src/week2_kernels.metal)。
+
+- RMSNorm：一组线程处理一行，`D ≤ 4096` 时每线程在寄存器中保留最多 4 个值，先在 SIMD 内归约平方和，必要时跨 SIMD 合并。更宽的行用 256 线程分两遍读取。
+- RoPE：输入 `[1,L,H,128]`。线程坐标 x 选择通道对 `(i, i+64)`，y 选择连续 4 个头，z 选择 token。每线程只算一次角度，复用到最多 4 个头。位置由历史长度加块内位置得到。
+- SwiGLU：gate 和 up 已分别投影完成。每线程对一个特征用 FP32 算 `SiLU(gate) × up`，写回 BF16。
 
 ## 为什么有几种注意力内核
 
-每条路径都保持因果约束：若本轮查询长度是 L，写入后的可见长度是 S，第 i 个查询最多读取逻辑位置 S−L+i。每个分块维护最大值、指数和与加权 V 的和。合并时先换到同一个最大值，再归一化，避免构造完整的注意力分数矩阵。
+默认使用 [Week 3 分派](../src/kazebox/extensions/src/paged_attention.cpp) 和 [分页注意力](../src/kazebox/extensions/src/paged_attention.metal)。进入原生扩展时，Q 从 `[B,Hq,L,D]` 变成 `[B × Hq,L,D]`，K/V 保持分页布局。下面按 Qwen3 的 BF16、D=128 说明。L 指**本轮输入长度**，不是整个历史。
 
-| 条件 | 路径 |
+| 条件 | 线程组的任务 |
 | --- | --- |
-| M5 已验证架构、首次连续预填充、L ≥ 32 | [flash_mpp](../src/kazebox/backends/kernels/flash_mpp.metal)：一组 SIMD 处理 16 行查询，循环读 32 行 KV，在寄存器中衔接两次矩阵乘。尾块向前滑动，屏蔽重复的键与重复写入。 |
-| 其他多行输入且 S > 8 | [flash](../src/kazebox/backends/kernels/flash.metal)：一组 SIMD 负责 8 行查询，每轮 16 个键，支持跨页分块。 |
-| 单行解码或 S ≤ 8 | [paged](../src/kazebox/backends/kernels/paged.metal)：每组 8 个 SIMD，组内每个 lane 管 4 个通道，按时间位置交错处理历史。 |
-| 单行且 S ≥ 1536 | 同一头切成 8 段，超过 4096 时切成 16 段。[merge](../src/kazebox/backends/kernels/merge.metal) 用 FP32 合并各段的最大值、质量和未归一化输出。 |
+| `L = 1` | `paged_decode_128`：8 个 SIMD 分摊同一个头的历史位置。每个 lane 负责 4 个通道，最后合并各 SIMD 的在线 softmax 统计量。 |
+| `2 ≤ L ≤ 8` | `paged_prefill_128`：一组只有 1 个 SIMD，计算一个查询头的一行。 |
+| `L > 8` | `paged_attention_mma_bf16_d128`：8 个 SIMD 共算 64 行查询，每个 SIMD 负责 8 行，每轮协作加载 32 行 KV。 |
 
-MPP 快路径使用特定协作张量布局，只有已验证的 `applegpu_g17g` 启用；通用 Flash 仍是自研 Metal，而不是切换到 MLX SDPA。整个 Metal 后端的 GEMM 仍需要 Metal 4。
+写入后若可见长度为 S，查询行 i 最多读取逻辑位置 `S-L+i`。各块使用在线 softmax，不需要物化完整的分数矩阵。[Week 2 稠密 FlashAttention](../src/kazebox/extensions/src/flash_attention.metal) 仍可独立对照：BF16、D=128、L ≥ 9 时处理 32 行查询、每轮 16 行 KV；短输入用原版分组 FP32 路径。默认的分页推理无需先拼接出连续 KV。
 
 ## 页表与请求生命周期
 
-`SessionState` 每页 32 个 token。逻辑位置 39 在第 1 页内偏移 7；若页表为 `[2, 0, 1]`，实际读取的是物理页 0 的第 7 个槽位。所有层共享位置映射，各自保留独立 K/V。默认依顺序排页，测试会打乱顺序并用 NaN 填充无效槽位。
+1. [Qwen3](../src/kazebox/models/qwen3.py) 每层持有一个 [TinyKvPagedPool](../src/kazebox/paged_kv_cache.py)。[SessionState](../src/kazebox/cache.py) 限制请求长度，并为每层绑定独立的 `TinyKvPagedCache`。物理 K/V 各为 `[P,Hkv,128,D]`，首次写入至少分配 4 页，容量不足时翻倍。每个有效 token 跨 36 层的 KV 数据共 `36 × 2 × 8 × 128 × 2 = 144 KiB`，不含空槽和临时空间。
+2. `update_and_fetch_paged` 将新 K/V 按页切片，用 `paged_cache_update` 写入，返回页表与有效长度。例：逻辑位置 131 在逻辑页 1、偏移 3；若表为 `[2,0]`，就读物理页 0 的槽位 3。未填充槽位不参与注意力。
+3. 各层从同一个绝对位置开始。全部成功后推进请求游标，构图中途失败则回退已追加的层。分块预填充时，中间块只写缓存，不做词表投影。
+4. [生成循环](../src/kazebox/engine.py) 与 TinyLLM 一样，先算 `logits - logsumexp(logits)`，再选 argmax 并同步取得 token。遇到 EOS 立即结束，不提前提交下一步。
+5. 请求结束或回调异常时归还物理页。页池仍归模型所有；页可复用，但旧请求的内容不作为新请求的上下文。
 
-1. 按输入长度和生成上限预留页。每个 token 的 KV 字节数为 `36 × 2 × 8 × 128 × 2 = 147456`，即 144 KiB，不含权重、对齐和算子临时空间。
-2. 同一轮的 36 层共用同一个起点。全部完成后才推进一次游标。
-3. 首轮先完成必要的缓存写入，再返回第一个 token。后续将 GPU 上的 argmax 直接传给下一次前向，最多提前执行一步。若遇到 EOS，未交付的下一步会被丢弃。
-4. 正常退出、达到上限或输出回调抛出异常时释放请求持有的 KV；这不同于强制清空 MLX 的全局内存池。
-
-P1 为每个请求单独预留页面，没有实现跨请求的物理页池、写时复制或抢占。未来混合模型还需要把递归状态、卷积窗口和稀疏索引纳入会话，不能只复用这些 KV 页。
+`MLXOps` 对照使用独立的存储和稠密注意力，不经上述 C++ 扩展。P1 没有跨请求共享前缀、并发调度或抢占。

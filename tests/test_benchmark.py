@@ -44,6 +44,10 @@ def test_summary_uses_medians_and_pooled_percentiles():
     official = rows[0] | {"backend": "mlx-lm", "output_sha256": "other"}
     custom, native = summarize([*rows, official])
     assert not custom["matches_mlx_lm"] and native["matches_mlx_lm"]
+    original = rows[0] | {"backend": "tinyllm"}
+    custom, native, tiny = summarize([*rows, official, original])
+    assert custom["matches_tinyllm"] and not custom["matches_mlx_lm"]
+    assert not native["matches_tinyllm"] and tiny["matches_tinyllm"]
     rows[1]["output_sha256"] = "different"
     assert not summarize(rows)[0]["stable_tokens"]
 

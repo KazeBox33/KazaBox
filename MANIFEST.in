@@ -1,0 +1,8 @@
+include src/kazebox/extensions/CMakeLists.txt
+include src/kazebox/extensions/bindings.cpp
+recursive-include src/kazebox/extensions/src *.cpp *.h *.metal
+recursive-include benchmarks *.py
+recursive-include tests *.py
+recursive-include docs *.md
+include uv.lock
+global-exclude *.so *.dylib *.metallib *.air *.pyc

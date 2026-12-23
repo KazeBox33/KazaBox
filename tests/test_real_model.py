@@ -8,7 +8,7 @@ import pytest
 from kazebox import snapshot
 from kazebox.backends.metal import MetalOps
 from kazebox.cli import encode
-from kazebox.engine import generate
+from kazebox.engine import generate, greedy_token
 from kazebox.models.qwen3 import Qwen3
 
 pytestmark = [
@@ -48,5 +48,5 @@ def test_metal_stream_matches_serial_decode():
         for i, token in enumerate(out.tokens):
             scores = model.forward(ids if not i else [out.tokens[i - 1]], state=state)
             assert mx.all(mx.isfinite(scores)).item()
-            assert scores.argmax().item() == token
+            assert greedy_token(scores).item() == token
         assert state.length == len(ids) + 11

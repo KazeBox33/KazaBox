@@ -5,8 +5,7 @@ from pathlib import Path
 
 import mlx.core as mx
 
-from kazebox.backends.mlx import MLXOps
-from kazebox.cache import SessionState
+from kazebox.cache import PAGE_SIZE, SessionState
 from kazebox.models.weights import Weights
 
 
@@ -14,11 +13,27 @@ class Qwen3:
     def __init__(self, weights: Weights, ops=None):
         self.weights = weights
         self.shape = weights.shape
-        self.ops = MLXOps() if ops is None else ops
+        if ops is None:
+            # Keep the native library out of the independent MLX control process.
+            from kazebox.backends.metal import MetalOps
+
+            ops = MetalOps()
+        self.ops = ops
+        self.page_pools = None
+        if self.ops.uses_paged_cache:
+            from kazebox.paged_kv_cache import TinyKvPagedPool
+
+            self.page_pools = [TinyKvPagedPool(PAGE_SIZE) for _ in self.weights.blocks]
 
     @classmethod
     def load(cls, directory: Path, ops=None):
         return cls(Weights.load(directory), ops)
+
+    def create_kv_cache(self, capacity: int | None = None) -> SessionState:
+        state = SessionState(self.shape, self.shape.limit if capacity is None else capacity)
+        if self.page_pools is not None:
+            state.attach(self.page_pools)
+        return state
 
     def forward(
         self,
@@ -34,19 +49,40 @@ class Qwen3:
             raise ValueError("Input must be non-empty and fit the model context")
         if any(type(t) is not int or not 0 <= t < s.vocab for t in tokens):
             raise ValueError("Token outside vocabulary")
-        return self._forward_ids(mx.array(tokens, dtype=mx.int32), state, trace, cache_only)
+        ids = mx.array(tokens, dtype=mx.int32)
+        if state is None and self.page_pools is not None and not cache_only:
+            # Week 3 uses physical pages even for a one-shot forward. Materialize
+            # before those same slots can be handed to another request.
+            with self.create_kv_cache(length) as temporary:
+                scores = self._forward_ids(ids, temporary, trace)
+                temporary.evaluate(scores)
+                return scores
+        return self._forward_ids(ids, state, trace, cache_only)
 
     def _forward_ids(self, ids, state, trace=None, cache_only=False):
         """Only accepts CPU-validated prompts or the previous on-device argmax."""
-        s, op = self.shape, self.ops
-        length = ids.size
         if cache_only and state is None:
             raise ValueError("Cache-only prefill requires a session")
-        position = 0
         if state is not None:
-            state.check(s, length)
-            position = state.length
+            state.check(self.shape, ids.size)
+            if self.page_pools is not None:
+                state.attach(self.page_pools)
+        try:
+            scores = self._transform(ids, state, trace, cache_only)
+        except BaseException:
+            if state is not None:
+                # A failure in layer i must not leave earlier layers one chunk ahead.
+                for layer in state.paged_layers:
+                    layer.rewind(layer.offset - state.length)
+            raise
+        if state is not None:
+            state.length += ids.size
+        return scores
 
+    def _transform(self, ids, state, trace, cache_only):
+        s, op = self.shape, self.ops
+        length = ids.size
+        position = 0 if state is None else state.length
         x = op.embed(ids, self.weights.embedding)
         if trace is not None:
             trace.append(x)
@@ -57,11 +93,20 @@ class Qwen3:
             v = op.linear(a, block.v).reshape(length, s.kv_heads, s.dim)
             q = op.rope(op.rms(q, block.q_norm, s.eps), position, s.theta)
             k = op.rope(op.rms(k, block.k_norm, s.eps), position, s.theta)
-            layer = state.write(index, k, v) if state is not None else None
-            if position:
-                attended = op.paged(q, layer, state, position + length)
+            if state is not None and self.page_pools is not None:
+                metadata = state.paged_layers[index].update_and_fetch_paged(
+                    k.transpose(1, 0, 2)[None],
+                    v.transpose(1, 0, 2)[None],
+                    mask_length=length,
+                    mask="causal" if length > 1 else None,
+                )
+                attended = op.paged(q, metadata)
             else:
-                attended = op.attention(q, k, v)
+                layer = state.write(index, k, v) if state is not None else None
+                if position:
+                    attended = op.paged(q, layer, state, position + length)
+                else:
+                    attended = op.attention(q, k, v)
             x = x + op.linear(attended.reshape(length, -1), block.out)
 
             a = op.rms(x, block.post, s.eps)
@@ -74,6 +119,4 @@ class Qwen3:
         if not cache_only:
             last = op.rms(x[-1:], self.weights.norm, s.eps)
             scores = op.linear(last, self.weights.embedding)[0]
-        if state is not None:
-            state.length += length
         return scores

@@ -1,16 +1,15 @@
 """Check the custom paths on Apple GPUs, including tile tails and non-identity pages."""
 
-from dataclasses import replace
-
 import mlx.core as mx
 import pytest
 
 from kazebox.backends.metal import MetalOps
 from kazebox.backends.mlx import MLXOps
-from kazebox.cache import SessionState
 from kazebox.engine import generate
+from kazebox.extensions import tiny_llm_ext
 from kazebox.models.qwen3 import Qwen3
 from kazebox.models.weights import W4
+from kazebox.paged_kv_cache import TinyKvPagedCache, TinyKvPagedPool
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="Metal required")
 
@@ -40,6 +39,11 @@ def assert_close(actual, reference, max_abs, mean_abs):
         (1, 12, 128, "gemv"),
         (3, 64, 384, "gemv"),
         (7, 68, 256, "gemv"),
+        (8, 67, 128, "gemv"),
+        (9, 67, 128, "gemm"),
+        (9, 64, 128, "gemm"),
+        (33, 128, 256, "gemm"),
+        (65, 128, 256, "gemm"),
         (32, 64, 128, "gemm"),
         (39, 128, 256, "gemm"),
         (64, 64, 512, "gemm"),
@@ -76,20 +80,24 @@ def test_embedding_order_and_affine_bias(ops):
     assert_close(result, MLXOps().embed(ids, w), 0, 0)
 
 
-@pytest.mark.parametrize("width", [128, 2560])
+@pytest.mark.parametrize("width", [1, 16, 128, 129, 2560, 4096, 4097, 8193])
 def test_rms(ops, width):
     x = random_bf(17, width)
     x[0, :] = 0
     scale = random_bf(width)
-    assert_close(ops.rms(x, scale, 1e-6), MLXOps().rms(x, scale, 1e-6), 0.04, 1e-4)
+    # TinyLLM multiplies the FP32 normalized value by the weight before casting.
+    xf = x.astype(mx.float32)
+    expected = xf * mx.rsqrt(mx.mean(xf * xf, axis=-1, keepdims=True) + 1e-6) * scale
+    result = ops.rms(x, scale, 1e-6)
+    assert result.dtype == mx.bfloat16 and result.shape == x.shape
+    assert mx.allclose(result.astype(mx.float32), expected, atol=1e-5, rtol=5e-3).item()
 
 
-def test_rms_rounding_at_bf16_boundary(ops):
-    # Includes a value that rounded to -1.25 rather than -1.2421875 with fast rsqrt.
+def test_rms_rounding_matches_native_extension(ops):
     mx.random.seed(2026)
     x = random_bf(8192, 128)
     scale = mx.ones(128, dtype=mx.bfloat16)
-    assert_close(ops.rms(x, scale, 1e-6), MLXOps().rms(x, scale, 1e-6), 0, 0)
+    assert_close(ops.rms(x, scale, 1e-6), tiny_llm_ext.rms_norm(x, scale, 1e-6), 0, 0)
 
 
 @pytest.mark.parametrize("offset,heads", [(0, 32), (31, 8), (2048, 8), (65000, 8)])
@@ -102,7 +110,28 @@ def test_swiglu(ops):
     gate = random_bf(7, 9728)
     gate[0, :4] = mx.array([-120, -2, 2, 120], dtype=mx.bfloat16)
     up = random_bf(7, 9728)
-    assert_close(ops.activate(gate, up), MLXOps().activate(gate, up), 0.04, 1e-4)
+    g = gate.astype(mx.float32)
+    expected = g * mx.sigmoid(g) * up.astype(mx.float32)
+    out = ops.activate(gate, up)
+    assert out.dtype == mx.bfloat16 and out.shape == gate.shape
+    assert mx.allclose(out.astype(mx.float32), expected, atol=1e-6, rtol=5e-3).item()
+
+
+def remapped(k, v, order, mask, page_size=32):
+    pool = TinyKvPagedPool(page_size)
+    for _ in order:
+        pool.allocate_page()
+    for page in reversed(order):
+        pool.free_page(page)
+    # Poison every unwritten slot: multiplying a masked NaN by zero is still NaN.
+    shape = (len(order), k.shape[1], page_size, k.shape[-1])
+    pool._storage = tuple(mx.full(shape, mx.nan, dtype=k.dtype) for _ in range(2))
+    cache = TinyKvPagedCache(pool)
+    result = cache.update_and_fetch_paged(
+        k.transpose(1, 0, 2)[None], v.transpose(1, 0, 2)[None], mask=mask
+    )
+    assert cache.page_ids == list(order[: cache.num_pages])
+    return result
 
 
 @pytest.mark.parametrize(
@@ -126,25 +155,17 @@ def test_swiglu(ops):
         (255, 19),
     ],
 )
-def test_attention_causal_tail_and_remapped_pages(ops, mini, total, query):
+def test_attention_causal_tail_and_remapped_pages(ops, total, query):
     # Query positions are the last query rows of a context of length total.
     q = random_bf(query, 4, 128)
     k = random_bf(total, 1, 128)
     v = random_bf(total, 1, 128)
     reference = MLXOps().attention(q, k, v)
     assert_close(ops.attention(q, k, v), reference, 0.032, 0.001)
-    with SessionState(mini.shape, 256, page_order=[4, 7, 1, 3, 0, 2, 6, 5]) as state:
-        layer = state.layers[0]
-        # Poison unused slots: a masked read followed by 0 * NaN would still fail.
-        layer.keys[:] = mx.nan
-        layer.values[:] = mx.nan
-        state.write(0, k, v)
-        out = ops.paged(q, layer, state, total)
-        assert_close(out, reference, 0.032, 0.001)
-    if query == 1 or total <= 8:
-        assert ops.calls["paged"] == 2
-    else:
-        assert ops.calls["flash"] + ops.calls["flash_mpp"] == 2
+    metadata = remapped(k, v, [4, 7, 1, 3, 0, 2, 6, 5], "causal" if query > 1 else None)
+    assert_close(ops.paged(q, metadata), reference, 0.032, 0.001)
+    path = "paged_decode" if query == 1 else "paged_prefill" if query <= 8 else "paged_mma"
+    assert ops.calls == {path: 1, "flash" if query > 8 else "dense_fp32": 1}
 
 
 def test_future_keys_cannot_change_earlier_queries(ops):
@@ -161,10 +182,10 @@ def test_future_keys_cannot_change_earlier_queries(ops):
 def test_complete_metal_generation(ops, mini):
     model = Qwen3(mini.weights, ops)
     generate(model, list(range(80)), 3, chunk_size=41, stop_on_eos=False)
-    required = {"embedding", "gemv", "gemm", "rms", "rope", "swiglu", "flash", "paged"}
-    if ops.mpp_attention:
-        required.add("flash_mpp")
+    required = {"embedding", "gemv", "gemm", "rms", "rope", "swiglu", "paged_mma", "paged_decode"}
     assert set(ops.calls) == required
+    assert ops.calls["paged_mma"] == ops.calls["paged_decode"] == 2 * mini.shape.layers
+    assert all(pool.num_pages == pool.num_free_pages for pool in model.page_pools)
 
 
 @pytest.mark.parametrize("length", [32, 33, 47, 48, 63, 64, 66, 97, 128, 151, 257, 512])
@@ -172,41 +193,33 @@ def test_dense_prefill_tail_tiles(ops, length):
     q, k, v = (random_bf(length, h, 128) for h in (8, 2, 2))
     target = MLXOps().attention(q, k, v)
     assert_close(ops.attention(q, k, v), target, 0.032, 0.001)
-    if ops.mpp_attention:
-        assert ops.calls["flash_mpp"] == 1
-        ops.mpp_attention = False
-        assert_close(ops.attention(q, k, v), target, 0.032, 0.001)
+    assert ops.calls == {"flash": 1}
 
 
 def test_incompatible_metal_layout_raises(ops):
     with pytest.raises(ValueError, match="RoPE"):
         ops.rope(random_bf(1, 1, 64), 1, 10000)
-    with pytest.raises(ValueError, match="BF16"):
-        ops.activate(mx.ones(8), mx.ones(8))
+    with pytest.raises(ValueError, match="dtype"):
+        ops.activate(mx.ones(8), mx.ones(8, dtype=mx.bfloat16))
     with pytest.raises(ValueError, match="GQA"):
         ops.attention(random_bf(2, 3, 128), random_bf(2, 2, 128), random_bf(2, 2, 128))
-    assert not ops.calls
+    assert "rope" not in ops.calls and "flash" not in ops.calls
 
 
 @pytest.mark.parametrize("length", [1535, 1536, 2049, 4096, 4133])
-def test_split_decode_uses_absolute_page_positions(ops, mini, length):
-    shape = replace(mini.shape, limit=8192, heads=8, kv_heads=2)
+def test_long_decode_uses_absolute_page_positions(ops, length):
     order = list(reversed(range((length + 31) // 32)))
     q = random_bf(1, 8, 128)
     k, v = random_bf(length, 2, 128), random_bf(length, 2, 128)
-    with SessionState(shape, length, page_order=order) as state:
-        state.layers[0].keys[:] = mx.nan
-        state.layers[0].values[:] = mx.nan
-        layer = state.write(0, k, v)
-        out = ops.paged(q, layer, state, length)
-        # SDPA may switch strategies at long lengths. Check a direct FP32 sum
-        # over grouped queries independently of either fused implementation.
-        queries = q.reshape(2, 4, 1, 128).astype(mx.float32)
-        keys = k.transpose(1, 0, 2)[:, None].astype(mx.float32)
-        values = v.transpose(1, 0, 2)[:, None].astype(mx.float32)
-        scores = mx.sum(queries * keys, axis=-1) * (128**-0.5)
-        probs = mx.softmax(scores, axis=-1, precise=True)
-        exact = mx.sum(probs[..., None] * values, axis=2).reshape(q.shape)
-        assert_close(out, exact.astype(mx.bfloat16), 0.0005, 1e-6)
-        assert_close(out, MLXOps().attention(q, k, v), 0.002, 1e-4)
-    assert ops.calls["merge"] == int(length >= 1536)
+    out = ops.paged(q, remapped(k, v, order, None))
+    # SDPA may switch strategies at long lengths. Check a direct FP32 sum
+    # over grouped queries independently of either fused implementation.
+    queries = q.reshape(2, 4, 1, 128).astype(mx.float32)
+    keys = k.transpose(1, 0, 2)[:, None].astype(mx.float32)
+    values = v.transpose(1, 0, 2)[:, None].astype(mx.float32)
+    scores = mx.sum(queries * keys, axis=-1) * (128**-0.5)
+    probs = mx.softmax(scores, axis=-1, precise=True)
+    exact = mx.sum(probs[..., None] * values, axis=2).reshape(q.shape)
+    assert_close(out, exact.astype(mx.bfloat16), 0.0005, 1e-6)
+    assert_close(out, MLXOps().attention(q, k, v), 0.002, 1e-4)
+    assert ops.calls == {"paged_decode": 1}

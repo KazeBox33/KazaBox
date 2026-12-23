@@ -7,8 +7,6 @@ from time import perf_counter
 
 import mlx.core as mx
 
-from kazebox.cache import SessionState
-
 
 @dataclass(frozen=True)
 class Generation:
@@ -29,22 +27,10 @@ class Generation:
         return len(self.intervals) / sum(self.intervals) if self.intervals else None
 
 
-def _sample(model, scores, state, limit):
-    selected = scores.argmax(keepdims=True)
-    state.evaluate(selected)
-    yield selected.item()
-
-    # Keep one decode in flight. The GPU consumes its predecessor's argmax;
-    # Python only waits for that predecessor when it needs to emit the token.
-    for i in range(1, limit):
-        next_scores = model._forward_ids(selected, state)
-        pending = next_scores.argmax(keepdims=True)
-        mx.async_eval(pending)
-        if i > 1:
-            yield selected.item()
-        selected = pending
-    if limit > 1:
-        yield selected.item()
+def greedy_token(scores: mx.array) -> mx.array:
+    # Match TinyLLM simple_generate_with_kv_cache, including BF16 rounding.
+    logprobs = scores - mx.logsumexp(scores, keepdims=True)
+    return mx.argmax(logprobs, keepdims=True).astype(mx.int32)
 
 
 def generate(
@@ -56,7 +42,7 @@ def generate(
     stop_on_eos: bool = True,
     on_token: Callable[[int], None] | None = None,
 ) -> Generation:
-    """Greedy decode. A speculative step after an early EOS is never emitted."""
+    """Generate synchronously, checking EOS before issuing the next decode."""
     if not prompt or type(max_new_tokens) is not int or max_new_tokens <= 0:
         raise ValueError("Pass a non-empty prompt and a positive generation length")
     if chunk_size is not None and (type(chunk_size) is not int or chunk_size <= 0):
@@ -68,7 +54,8 @@ def generate(
     tokens, arrivals = [], []
     reason = "length"
     start = perf_counter()
-    with SessionState(model.shape, len(prompt) + max_new_tokens - 1) as state:
+    capacity = len(prompt) + max_new_tokens - 1
+    with model.create_kv_cache(capacity) as state:
         for offset in range(0, len(prompt), step):
             part = prompt[offset : offset + step]
             if offset + len(part) < len(prompt):
@@ -77,7 +64,11 @@ def generate(
             else:
                 scores = model.forward(part, state=state)
 
-        for token in _sample(model, scores, state, max_new_tokens):
+        for i in range(max_new_tokens):
+            selected = greedy_token(scores)
+            if i == 0:
+                state.evaluate(selected)
+            token = selected.item()
             arrivals.append(perf_counter())
             tokens.append(token)
             if stop_on_eos and token == model.shape.eos:
@@ -85,4 +76,6 @@ def generate(
                 break
             if on_token is not None:
                 on_token(token)
+            if i + 1 < max_new_tokens:
+                scores = model._forward_ids(selected, state)
     return Generation.from_times(tokens, reason, start, arrivals)
