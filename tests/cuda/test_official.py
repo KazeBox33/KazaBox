@@ -11,7 +11,7 @@ from torch.nn import functional as F  # noqa: E402
 
 from kazebox import LLM, SamplingParams, snapshot  # noqa: E402
 from kazebox.cli import encode  # noqa: E402
-from kazebox.cuda.official import Dense, OfficialReader, ShardedPhrases  # noqa: E402
+from kazebox.cuda.official import Dense, OfficialReader, RowReader, ShardedPhrases  # noqa: E402
 from kazebox.cuda.tier import ExpertBank, ExpertTier, HostRows, host_budget  # noqa: E402
 from kazebox.cuda.weights import _shard  # noqa: E402
 
@@ -169,3 +169,90 @@ def test_host_hit_after_gpu_eviction(device):
         stats["requested_bytes"]
         == stats["file_bytes"] + stats["host_hit_bytes"] + stats["hit_bytes"]
     )
+
+
+@pytest.mark.parametrize("slots", [0, 1, 3, 8, 12])
+@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+def test_warm_experts_are_exclusive_and_need_no_file_reads(slots, device):
+    torch.manual_seed(37)
+    gate_up = torch.randn(2, 6, 16, 32).bfloat16()
+    down = torch.randn(2, 6, 32, 8).bfloat16()
+    banks = [
+        ExpertBank(g.view(torch.int16).numpy().copy(), d.view(torch.int16).numpy().copy())
+        for g, d in zip(gate_up, down, strict=True)
+    ]
+    width = banks[0].row_bytes
+    tier = ExpertTier(banks, width * slots, host_mib=1, warm=True, device=device)
+    assert tier.metrics()["file_bytes"] == 0
+    for bank in banks:
+        bank.gate_up.fill(0)
+        bank.down.fill(0)
+    # Include wide prefill, duplicate routes and repeated cross-layer evictions.
+    results = []
+    for step in range(12):
+        for bank in banks:
+            layer = bank.layer
+            count = 13 if step % 3 == 0 else 1
+            ids = (torch.arange(2 * count).reshape(count, 2) + step + layer) % 6
+            x = torch.randn(count, 32, device=device, dtype=torch.bfloat16)
+            results.append((x, ids, layer, bank(x, ids.to(device), count)))
+            host = {i for index, i in tier.host.cache if index == layer}
+            assert not host.intersection(bank.cached)
+            assert host.union(bank.cached) == set(range(6))
+            assert bank.policy.resident == set(bank.cached)
+            assert not bank.free
+    for x, ids, layer, actual in results:
+        expected = []
+        for token, route in zip(x, ids.tolist(), strict=True):
+            for expert in route:
+                gate, up = F.linear(token, gate_up[layer, expert].to(device)).chunk(2)
+                expected.append(F.linear(F.silu(gate) * up, down[layer, expert].to(device)))
+        torch.testing.assert_close(actual, torch.stack(expected).view_as(actual))
+    stats = tier.metrics()
+    assert stats["file_bytes"] == 0
+    assert stats["host_hit_bytes"] == stats["demand_bytes"]
+    assert stats["host_cache_bytes"] == (12 - slots) * width
+    assert 0 <= stats["demotion_bytes"] <= stats["demand_bytes"]
+    if 0 < slots < 12:
+        assert stats["demotion_bytes"] > 0
+
+
+def test_warm_experts_reject_incomplete_budget():
+    bank = ExpertBank(np.zeros((2, 4, 4), np.int16), np.zeros((2, 4, 2), np.int16))
+    with pytest.raises(ValueError, match="--expert-host-mib >= 1"):
+        ExpertTier([bank], bank.row_bytes, warm=True, device="cpu")
+
+
+@pytest.mark.skipif(not hasattr(os, "preadv"), reason="Linux positional I/O")
+def test_phrase_reads_across_files_and_nonzero_offsets(tmp_path):
+    parts = []
+    for i in range(2):
+        path = tmp_path / f"part{i}"
+        rows = (np.arange(9 * 128, dtype=np.int16) + i * 2000).reshape(9, 128)
+        path.write_bytes(b"head" + rows.tobytes())
+        mapping = np.memmap(path, mode="c", offset=4, dtype=np.uint8)
+        for offset in [0, 5]:
+            parts.append(np.ndarray((4, 128), np.int16, buffer=mapping, offset=offset * 256))
+    reader = RowReader(parts)
+    try:
+        assert len(reader.files) == 2
+        shard = np.arange(97) % 4
+        row = np.arange(97) // 4 % 4
+        dst = np.empty((97, 128), np.int16)
+        reader.read(shard, row, dst)
+        np.testing.assert_array_equal(dst, np.stack(parts)[shard, row])
+        with pytest.raises(OSError, match="Incomplete"):
+            reader.read([0], [10], dst[:1])
+    finally:
+        reader.close()
+    assert all(f.closed for f in reader.files.values())
+
+
+def test_cgroup_guard_counts_shared_pinned_memory(tmp_path, monkeypatch):
+    from kazebox.cuda import tier
+
+    monkeypatch.setattr(tier, "Path", lambda _: tmp_path)
+    (tmp_path / "memory.max").write_text(str(60 << 30))
+    (tmp_path / "memory.stat").write_text(f"anon {1 << 30}\nshmem {43 << 30}\n")
+    with pytest.raises(ValueError, match="Not enough host RAM"):
+        host_budget(16000)

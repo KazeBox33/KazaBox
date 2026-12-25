@@ -59,7 +59,7 @@ class Heat:
         self.heat = np.zeros(experts, np.float32)
         self.resident = set()
 
-    def observe(self, ids, counts, routes=None):
+    def observe(self, ids, counts, routes=None, *, swap_cost=0):
         if not self.slots:
             return set()
         if routes is not None and routes.ndim == 3 and routes.shape[1] > 8:
@@ -85,6 +85,18 @@ class Heat:
         active = set(ids.tolist())
         if active <= self.resident:
             return self.resident
+        if swap_cost and len(self.resident) == self.slots:
+            # Exclusive tiers must copy evictions back to RAM. One rare hit
+            # does not justify two transfers; use a scratch row instead.
+            cold = sorted(self.resident, key=self.heat.__getitem__)
+            hot = sorted(active - self.resident, key=self.heat.__getitem__, reverse=True)
+            keep = self.resident.copy()
+            for old, new in zip(cold, hot, strict=False):
+                if self.heat[new] <= self.heat[old] + swap_cost:
+                    break
+                keep.remove(old)
+                keep.add(new)
+            return keep
         # All active rows must coexist when computing directly out of the cache.
         if len(active) <= self.slots:
             cold = self.resident - active

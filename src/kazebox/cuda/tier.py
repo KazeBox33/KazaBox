@@ -21,16 +21,17 @@ def host_budget(limit_mib):
     memory = psutil.virtual_memory()
     room = memory.available
     root = Path("/sys/fs/cgroup")
-    for directory, name, key in [
-        (root, "memory.max", "anon"),
-        (root / "memory", "memory.limit_in_bytes", "total_rss"),
+    for directory, name, rss, shared in [
+        (root, "memory.max", "anon", "shmem"),
+        (root / "memory", "memory.limit_in_bytes", "total_rss", "total_shmem"),
     ]:
         limit = directory / name
         if limit.is_file() and (value := limit.read_text().strip()).isdigit():
             stats = dict(
                 line.split() for line in (directory / "memory.stat").read_text().splitlines()
             )
-            room = min(room, int(value) - int(stats.get(key, 0)))
+            # Pinned CUDA allocations may be charged to shmem, not anonymous RSS.
+            room = min(room, int(value) - int(stats.get(rss, 0)) - int(stats.get(shared, 0)))
     if (limit_mib << 20) > room - max(4 << 30, room // 8):
         raise ValueError("Not enough host RAM for --expert-host-mib; reduce it or use 0")
     return limit_mib << 20
@@ -74,15 +75,17 @@ class HostRows:
 
 
 class ExpertTier:
-    """One bounded device cache per layer and a small, shared host upload ring."""
+    """GPU slots plus a lazy host LRU or an exclusive GPU/host partition."""
 
-    def __init__(self, banks, available, cache_mib=None, *, host_mib=0, device="cuda"):
+    def __init__(self, banks, available, cache_mib=None, *, host_mib=0, warm=False, device="cuda"):
         if cache_mib is not None and (type(cache_mib) is not int or cache_mib < 0):
             raise ValueError("Expert cache size must be a nonnegative integer")
         self.device = torch.device(device)
         self.limit = available if cache_mib is None else cache_mib << 20
         self.width = banks[0].row_bytes
         self.requested = self.hits = self.capacity = 0
+        self.warm = warm
+        self.demoted = 0
         self.wait = 0.0
         rows = min(self.limit, available) // self.width
         rows = min(rows, sum(len(b.gate_up) for b in banks))
@@ -107,6 +110,48 @@ class ExpertTier:
         self.host = HostRows(
             self.width, self.host_limit or 4 * self.width, pin=self.device.type == "cuda"
         )
+        if warm:
+            self.populate(banks)
+
+    def populate(self, banks):
+        """Read each expert once; GPU rows do not occupy permanent host slots."""
+        needed = sum(len(b.gate_up) for b in banks) * self.width - self.capacity
+        if self.host_limit < needed:
+            raise ValueError(
+                f"--warm-experts needs --expert-host-mib >= {(needed + 2**20 - 1) >> 20}"
+            )
+        staging = HostRows(self.width, 4 * self.width, pin=self.host.pin)
+        for bank in banks:
+            for expert in range(len(bank.gate_up)):
+                key = (bank.layer, expert)
+                if bank.free:
+                    host, copied = staging.fetch(key, bank.gate_up[expert], bank.down[expert])
+                    dest = bank.free.pop()
+                    dest.copy_(host.view(torch.bfloat16), non_blocking=True)
+                    if copied is not None:
+                        copied.record()
+                    bank.cached[expert] = dest
+                else:
+                    self.host.fetch(key, bank.gate_up[expert], bank.down[expert])
+            bank.policy.resident = set(bank.cached)
+        if self.host.pin:
+            torch.cuda.current_stream(self.device).synchronize()
+
+    def exchange(self, bank, expert, victim):
+        """In one stream, read the host row before reusing it for the evicted row."""
+        key = (bank.layer, expert)
+        host, event = self.host.cache[key]
+        self.host.hits += self.width
+        weights = self.scratch
+        weights.copy_(host.view(torch.bfloat16), non_blocking=True)
+        if victim is not None:
+            old = bank.cached.pop(victim)
+            host.view(torch.bfloat16).copy_(old, non_blocking=True)
+            del self.host.cache[key]
+            self.host.cache[bank.layer, victim] = host, event
+            self.scratch = old
+            self.demoted += self.width
+        return weights
 
     def upload(self, bank, expert, dest):
         start = perf_counter()
@@ -127,6 +172,7 @@ class ExpertTier:
             "host_hit_bytes": self.host.hits,
             "host_cache_bytes": len(self.host.cache) * self.width if self.host_limit else 0,
             "file_bytes": self.requested - self.hits - self.host.hits,
+            "demotion_bytes": self.demoted,
             "prefetch_bytes": 0,
             "wait_seconds": self.wait,
             "overlap_layers": 0,
@@ -142,7 +188,7 @@ class ExpertBank:
     def __call__(self, x, ids, steps):
         routes = ids.cpu().numpy().reshape(-1, steps, ids.shape[-1])
         unique, counts = np.unique(routes, return_counts=True)
-        keep = self.policy.observe(unique, counts, routes)
+        keep = self.policy.observe(unique, counts, routes, swap_cost=1.25 if self.tier.warm else 0)
         self.tier.requested += self.row_bytes * len(unique)
         # Sort routing positions, not weights. Each expert sees all its tokens in one GEMM.
         order = np.argsort(routes.ravel(), kind="stable")
@@ -168,11 +214,18 @@ class ExpertBank:
                 run(expert, self.cached[expert])
             else:
                 misses.append(expert)
-        for expert in self.cached.keys() - keep:
-            self.free.append(self.cached.pop(expert))
+        victims = self.cached.keys() - keep
+        if not self.tier.warm:
+            for victim in victims:
+                self.free.append(self.cached.pop(victim))
         for expert in misses:
-            weights = self.free.pop() if expert in keep else self.tier.scratch
-            self.tier.upload(self, expert, weights)
+            if self.tier.warm:
+                weights = self.tier.exchange(
+                    self, expert, victims.pop() if expert in keep else None
+                )
+            else:
+                weights = self.free.pop() if expert in keep else self.tier.scratch
+                self.tier.upload(self, expert, weights)
             run(expert, weights)
             if expert in keep:
                 self.cached[expert] = weights

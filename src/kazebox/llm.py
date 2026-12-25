@@ -22,6 +22,7 @@ class LLM:
         projections=None,
         expert_cache_mib=None,
         expert_host_mib=0,
+        warm_experts=False,
         expert_prefetch=False,
         expert_overlap=False,
         max_context=None,
@@ -32,8 +33,12 @@ class LLM:
         directory = snapshot.resolve(
             snapshot.QWEN4_W4 if backend == "cuda" and model is None else model
         )
-        if expert_host_mib and (backend != "cuda" or not snapshot.is_official(directory)):
-            raise ValueError("--expert-host-mib is for official Qwen4 BF16 on CUDA")
+        if (expert_host_mib or warm_experts) and (
+            backend != "cuda" or not snapshot.is_official(directory)
+        ):
+            raise ValueError(
+                "--expert-host-mib and --warm-experts are for official Qwen4 BF16 on CUDA"
+            )
         self.tokenizer = snapshot.tokenizer(directory)
         if backend == "cuda":
             hybrid = snapshot.is_qwen4(directory)
@@ -59,6 +64,7 @@ class LLM:
                     warm_ple=warm_ple,
                     expert_cache_mib=expert_cache_mib,
                     expert_host_mib=expert_host_mib,
+                    warm_experts=warm_experts,
                 )
             else:
                 from kazebox.cuda.qwen3 import Qwen3Cuda

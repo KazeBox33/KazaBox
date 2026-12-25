@@ -28,6 +28,7 @@ def load_llm(directory, args):
         projections=getattr(args, "projections", None),
         expert_cache_mib=args.expert_cache_mib,
         expert_host_mib=args.expert_host_mib,
+        warm_experts=args.warm_experts,
         expert_prefetch=args.expert_prefetch,
         expert_overlap=args.expert_overlap,
         max_context=args.max_context,
@@ -217,6 +218,11 @@ def main():
             help="Official CUDA BF16: optional pinned host LRU in MiB, allocated on demand",
         )
         sub.add_argument(
+            "--warm-experts",
+            action="store_true",
+            help="Preload BF16 experts across GPU and pinned RAM instead of lazy file reads",
+        )
+        sub.add_argument(
             "--expert-prefetch",
             action="store_true",
             help="Read predicted expert rows during attention or the preceding decode layer",
@@ -258,8 +264,12 @@ def main():
         args.backend = args.backend or (default_q4 if hybrid else "metal")
         if getattr(args, "lookup_window", 0) and args.backend != "mlx-native":
             raise ValueError("Suffix verification requires Qwen4 with mlx-native")
-        if args.expert_host_mib and not (cuda and snapshot.is_official(directory)):
-            raise ValueError("--expert-host-mib is for official Qwen4 BF16 on CUDA")
+        if (args.expert_host_mib or args.warm_experts) and not (
+            cuda and snapshot.is_official(directory)
+        ):
+            raise ValueError(
+                "--expert-host-mib and --warm-experts are for official Qwen4 BF16 on CUDA"
+            )
         if snapshot.is_official(directory) and not cuda:
             raise ValueError("Official Qwen4 BF16 requires --backend cuda")
         if cuda and hybrid and not (snapshot.is_w4(directory) or snapshot.is_official(directory)):

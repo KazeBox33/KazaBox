@@ -122,6 +122,8 @@ class Decoder:
 
     def close(self):
         self.captures.clear()
+        if self.ple is not None and hasattr(self.ple.table, "close"):
+            self.ple.table.close()
         self.tier = None
         self.pool = self.ple = self.embed = self.final = self.head = None
         self.layers.clear()

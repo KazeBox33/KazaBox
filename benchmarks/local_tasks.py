@@ -120,7 +120,7 @@ def unseen(tokenizer, run, batch, output):
         "decode_per_request": round(median(m["decode_per_request"] for m in measurements), 3),
         **{
             key: round(sum(m[key] for m in measurements), 1)
-            for key in ("expert_file_mib", "expert_upload_mib")
+            for key in ("expert_file_mib", "expert_upload_mib", "expert_demote_mib")
             if key in measurements[0]
         },
     }

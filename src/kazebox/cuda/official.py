@@ -1,7 +1,10 @@
 """Official Qwen4 BF16 text weights. Only backbone tensors move to the GPU at load."""
 
 import json
+import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -72,8 +75,46 @@ class OfficialReader(Reader):
         return ShardedPhrases(self.child("ple_embedding"), boundary)
 
 
+class RowReader:
+    """Concurrent positional reads avoid mapping many unrelated pages on network storage."""
+
+    workers = 16
+
+    def __init__(self, parts):
+        self.files = {}
+        self.spans = []
+        for part in parts:
+            mapping = part.base
+            if mapping.filename not in self.files:
+                file = Path(mapping.filename).open("rb", buffering=0)
+                self.files[mapping.filename] = file
+                if hasattr(os, "posix_fadvise"):
+                    os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_RANDOM)
+            offset = mapping.offset + part.ctypes.data - mapping.ctypes.data
+            self.spans.append((self.files[mapping.filename].fileno(), offset))
+        self.pool = ThreadPoolExecutor(max_workers=self.workers)
+
+    def read(self, part, row, dst):
+        width = dst.strides[0]
+
+        def gather(start):
+            for i in range(start, len(row), self.workers):
+                fd, base = self.spans[part[i]]
+                if os.preadv(fd, [dst[i]], base + int(row[i]) * width) != width:
+                    raise OSError("Incomplete Qwen4 phrase row")
+
+        list(self.pool.map(gather, range(min(self.workers, len(row)))))
+
+    def close(self):
+        self.pool.shutdown()
+        for file in self.files.values():
+            file.close()
+
+
 class ShardedPhrases:
     """Global phrase IDs address 128 equal-sized shards, not 16 files by head."""
+
+    reader = None
 
     def __init__(self, reader, boundary):
         self.boundary = boundary
@@ -100,6 +141,12 @@ class ShardedPhrases:
             reader.take(f"ngram_embedding.shard_{i}.weight", self.rows_per_part, 128)
             for i in range(128)
         ]
+        if hasattr(os, "preadv"):
+            self.reader = RowReader(self.parts)
+
+    def close(self):
+        if self.reader is not None:
+            self.reader.close()
 
     def lookup(self, history):
         ids = row_ids(history, self.boundary, self.multipliers, self.sizes, self.offsets)
@@ -107,7 +154,10 @@ class ShardedPhrases:
         # 16 x 128 BF16 values per token. Never concatenate the 40.96 GB table.
         out = torch.empty((len(row), 128), dtype=torch.int16, pin_memory=torch.cuda.is_available())
         dst = out.numpy()
-        for i in np.unique(part):
-            indices = np.flatnonzero(part == i)
-            dst[indices] = self.parts[i][row[indices]]
+        if self.reader is not None:
+            self.reader.read(part, row, dst)
+        else:
+            for i in np.unique(part):
+                indices = np.flatnonzero(part == i)
+                dst[indices] = self.parts[i][row[indices]]
         return out.view(torch.bfloat16).view(-1, 2048)

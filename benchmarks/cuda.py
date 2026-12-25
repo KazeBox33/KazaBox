@@ -73,6 +73,7 @@ def trial(engine, rows, output):
         stats.update(
             expert_hit_pct=100 * (requested - demand) / max(1, requested),
             expert_upload_mib=demand / 2**20,
+            expert_demote_mib=(after["demotion_bytes"] - before["demotion_bytes"]) / 2**20,
             host_hit_pct=100
             * (after["host_hit_bytes"] - before["host_hit_bytes"])
             / max(1, demand),
@@ -96,6 +97,7 @@ def benchmark(args):
         warm_ple=not args.cold_ple,
         expert_cache_mib=args.expert_cache_mib,
         expert_host_mib=args.expert_host_mib,
+        warm_experts=args.warm_experts,
     ) as llm:
         engine = llm.engine
         model = engine.model
@@ -120,6 +122,8 @@ def benchmark(args):
                     "shared_prefix": args.shared_prefix,
                     "graphs": model.graphs,
                     "expert_cache_mib": tier.capacity / 2**20 if tier else None,
+                    "expert_host_mib": tier.host_limit / 2**20 if tier else None,
+                    "warm_experts": args.warm_experts,
                     "coalesce": engine.blocks.coalesce_prefix,
                 }
             ),
@@ -181,6 +185,7 @@ if __name__ == "__main__":
     p.add_argument("--eager", action="store_true")
     p.add_argument("--expert-cache-mib", type=int)
     p.add_argument("--expert-host-mib", type=int, default=0)
+    p.add_argument("--warm-experts", action="store_true")
     p.add_argument("--no-coalesce", action="store_true", help="Control for --shared-prefix")
     prefixes = p.add_mutually_exclusive_group()
     prefixes.add_argument("--prefix", action="store_true")

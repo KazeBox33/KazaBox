@@ -49,10 +49,19 @@ KAZEBOX_TEST_BF16=1 python -m pytest -q tests/cuda/test_official.py
 
 例如在 60 GiB 内存、24 GiB 显存的独占机器上，可尝试 `--expert-host-mib 46080`。这不是最低要求。主机和显存会保留部分重复行，重复输入命中率高不代表换题也快。基准里的 `expert_file_mib` 是逻辑读取量，包含操作系统页缓存命中，不等于物理磁盘流量。
 
+**常驻服务**可以再加 `--warm-experts`。启动时一次读完 60 GiB 的路由专家，GPU 和主机内存各放一部分，不留重复的长期副本。例如 4 槽位、4096 上下文、关前缀时，显存放 16,008 MiB 专家，主机放 45,432 MiB。两层预算合计不足时明确报错，不会自动用掉更多内存。词组表仍在文件里，Linux 下用并发定位读取，减少随机访问引起的预读。首次加载较慢，适合一个进程持续服务多个请求。
+
+```bash
+kazebox serve --backend cuda --model Qwen/Qwen4-35B-A3B --expert-host-mib 46080 --warm-experts --max-num-seqs 4 --max-context 4096 --no-prefix-cache
+```
+
+交换过程只需要一个额外的 GPU 行：先把选中的主机专家复制到临时行，再把淘汰的显存专家写回刚腾出的主机位置，最后将旧显存位置作为下一个临时行。所有操作在同一条 CUDA 流中按序完成。为避免偶尔命中的专家引起双向搬运，只有当候选专家的衰减热度比旧专家高出 1.25 才会交换，否则算完即释放临时行。不会跳过任何路由，也不改变权重精度。
+
 同权重对照用两个独立的 Python 环境，按顺序运行。第一条用本项目的 PyTorch 环境，第二条在安装 vLLM 的环境中运行，项目源码需在 `PYTHONPATH`。vLLM 使用原生调度器、专家 CPU offload 和 PLE 磁盘映射，按卡上余量调整参数。两边都关闭前缀复用。
 
 ```bash
 python -m benchmarks.cuda --model Qwen/Qwen4-35B-A3B --expert-host-mib 46080 --unseen --batch 4 --output 16
+python -m benchmarks.cuda --model Qwen/Qwen4-35B-A3B --expert-host-mib 46080 --warm-experts --unseen --batch 4 --output 16
 python -m benchmarks.cuda_vllm --model Qwen/Qwen4-35B-A3B --offload 45 --memory 0.965 --unseen --batch 4 --output 16
 ```
 
