@@ -32,14 +32,21 @@ class MLXOps:
     def rope(self, x, position, theta):
         # Qwen rotates the two halves of each head, not adjacent channels.
         rotated = mx.fast.rope(
-            x.transpose(1, 0, 2),
+            x.swapaxes(-3, -2),
             x.shape[-1],
             traditional=False,
             base=theta,
             scale=1.0,
             offset=position,
         )
-        return rotated.transpose(1, 0, 2)
+        return rotated.swapaxes(-3, -2)
+
+    def batch_attention(self, q, k, v, mask):
+        out = mx.fast.scaled_dot_product_attention(
+            q.swapaxes(1, 2), k, v, scale=q.shape[-1] ** -0.5, mask=mask
+        )
+        # Idle rows do not have a softmax denominator.
+        return mx.where(mx.any(mask, axis=-1, keepdims=True), out, 0).swapaxes(1, 2)
 
     def activate(self, gate, up):
         return swiglu(gate, up)

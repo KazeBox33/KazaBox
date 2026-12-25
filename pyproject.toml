@@ -1,23 +1,39 @@
 [build-system]
-requires = ["setuptools==84.2.1", "mlx==0.32.4", "nanobind==3.1.0"]
+requires = [
+    "setuptools==84.2.1",
+    "mlx==0.32.5; sys_platform == 'darwin'",
+    "nanobind==3.1.0; sys_platform == 'darwin'",
+]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "kazebox"
 version = "0.1.0"
-description = "Local Qwen inference on Apple Silicon with TinyLLM C++ and Metal kernels"
+description = "Local Qwen inference with TinyLLM Metal and PyTorch CUDA kernels"
 license-files = ["LICENSES/*.txt"]
-requires-python = ">=3.12,<3.13"
+requires-python = ">=3.11,<3.13"
 dependencies = [
-    "mlx==0.32.4",
+    "aiohttp>=3.12,<4",
+    "mlx==0.32.5; sys_platform == 'darwin'",
+    "numpy==2.5.4; sys_platform == 'darwin'",
+    "numpy>=1.24,<2; sys_platform == 'linux' and python_version == '3.11'",
+    "numpy>=1.26,<3; sys_platform == 'linux' and python_version >= '3.12'",
+    "ninja>=1.11; sys_platform == 'linux'",
+    "psutil>=6,<8",
     "tokenizers==0.23.3",
 ]
+
+[project.optional-dependencies]
+mtp = ["zstandard==0.26.0"]
 
 [project.scripts]
 kazebox = "kazebox.cli:main"
 
 [tool.setuptools]
 include-package-data = false
+
+[tool.setuptools.package-data]
+"kazebox.cuda" = ["csrc/*.cu", "csrc/*.cuh"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -28,13 +44,12 @@ namespaces = false
 dev = [
     "mlx-lm==0.32.2",
     "transformers==5.23.0",
-    "numpy==2.5.4",
     "pytest==9.2.0",
     "ruff==0.17.5",
 ]
 
 [tool.uv]
-environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
+environments = ["sys_platform == 'darwin' and platform_machine == 'arm64' and python_version == '3.12'"]
 cache-keys = [
     { file = "pyproject.toml" },
     { file = "setup.py" },
@@ -48,7 +63,7 @@ cache-keys = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["model: requires the pinned local 4B snapshot"]
+markers = ["model: requires the pinned local 4B snapshot", "qwen4: requires the local 35B snapshot"]
 
 [tool.ruff]
 line-length = 100

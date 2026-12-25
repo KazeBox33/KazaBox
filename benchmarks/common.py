@@ -1,0 +1,76 @@
+"""Input generators and machine counters shared by the two benchmark drivers."""
+
+import subprocess
+from pathlib import Path
+
+
+def fixed_input(tokenizer, length: int) -> list[int]:
+    """Synthetic code context with a fixed suffix, not a quality benchmark."""
+
+    def encode(text):
+        return tokenizer.encode(text, add_special_tokens=False).ids
+
+    suffix = encode(
+        "\n# Write a Python function to run all the checks above.\ndef run_checks(x):\n"
+    )
+    if length <= len(suffix):
+        raise ValueError(f"Use at least {len(suffix) + 1} input tokens")
+    ids = []
+    i = 0
+    while len(ids) < length - len(suffix):
+        ids.extend(encode(f"def check_{i}(x):\n    return (x + {i}) % {i + 2} != 0\n\n"))
+        i += 1
+    return ids[: length - len(suffix)] + suffix
+
+
+def cuda_prompts(tokenizer, batch, length, mixed_code=False):
+    """Use exactly the same input rows in the native and PyTorch benchmark drivers."""
+    if not mixed_code:
+        base = fixed_input(tokenizer, length)
+        rows = [base.copy() for _ in range(batch)]
+        for i, row in enumerate(rows):
+            row[0] += i
+        return rows
+
+    # Each row is a different source file, cut to 1/8, 1/4, 1/2 or all of length.
+    root = Path(__file__).resolve().parents[1] / "src" / "kazebox"
+    files = [
+        "scheduler.py",
+        "llm_engine.py",
+        "llm.py",
+        "cuda/blocks.py",
+        "cuda/cache.py",
+        "cuda/decoder.py",
+        "cuda/runtime.py",
+        "cuda/weights.py",
+        "cuda/csrc/grouped.cu",
+        "cuda/csrc/course_cache.cu",
+        "cuda/csrc/course_pointwise.cu",
+        "cuda/csrc/course_w4.cu",
+        "cuda/csrc/hybrid.cu",
+        "cuda/csrc/index.cu",
+        "cuda/csrc/mixer.cu",
+        "cuda/csrc/course_attention.cu",
+    ]
+    if batch > len(files) or not 8 <= length <= 1024:
+        raise ValueError("Mixed code needs at most 16 rows and a maximum length of 8..1024")
+    rows = []
+    for i, name in enumerate(files[:batch]):
+        want = length >> (3 - i % 4)
+        code = (root / name).read_text(encoding="utf-8")
+        ids = tokenizer.encode(code, add_special_tokens=False).ids
+        if len(ids) < want:
+            raise ValueError(f"Not enough tokens in {name}")
+        rows.append(ids[:want])
+    return rows
+
+
+def swap_pages():
+    """System-wide page counters, not I/O attributed to this model."""
+    stats = subprocess.check_output(["vm_stat"], text=True)
+    return {
+        field: int(value.strip().rstrip("."))
+        for line in stats.splitlines()
+        for field, _, value in [line.partition(":")]
+        if field in ("Swapins", "Swapouts")
+    }

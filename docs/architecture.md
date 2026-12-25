@@ -1,6 +1,8 @@
 # P1：一个请求怎样生成下一个 token
 
-这一阶段一次生成一个请求。模型内部省略长度为 1 的 batch 维，投影后的注意力张量是 `[L, H, D]`。正式路径和 MLX 对照共享模型结构与生成循环，分别维护 KV 存储。
+本篇描述 Qwen3。Qwen4 的四路残差、稀疏索引、递推矩阵与 PLE 状态见 [P2 导读](qwen4.md)。
+
+本文先看 `kazebox run` 的单请求路径。模型内部省略长度为 1 的 batch 维，投影后的注意力张量是 `[L, H, D]`。正式路径和 MLX 对照共享模型结构与生成循环，分别维护 KV 存储。多请求如何共用这份模型，见[批处理与调度](batching.md)。
 
 ```text
 prompt -> tokenizer -> generate -> SessionState
@@ -87,4 +89,4 @@ sum(x[i] * w[i]) = scale * sum(x[i] * code[i]) + bias * sum(x[i])
 4. [生成循环](../src/kazebox/engine.py) 与 TinyLLM 一样，先算 `logits - logsumexp(logits)`，再选 argmax 并同步取得 token。遇到 EOS 立即结束，不提前提交下一步。
 5. 请求结束或回调异常时归还物理页。页池仍归模型所有；页可复用，但旧请求的内容不作为新请求的上下文。
 
-`MLXOps` 对照使用独立的存储和稠密注意力，不经上述 C++ 扩展。P1 没有跨请求共享前缀、并发调度或抢占。
+`MLXOps` 对照使用独立的存储和稠密注意力，不经上述 C++ 扩展。`generate` 不跨请求保留前缀；[LLMEngine](../src/kazebox/llm_engine.py) 则支持只读整页复用、并发调度和抢占。

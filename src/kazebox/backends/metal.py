@@ -24,8 +24,8 @@ def _offset(position):
 
 
 def _heads(x):
-    """[L, H, D] -> [B=1, H, L, D]. Only flatten B * H at the extension boundary."""
-    return x.transpose(1, 0, 2)[None]
+    """[L,H,D] or [B,L,H,D] -> [B,H,L,D]."""
+    return (x[None] if x.ndim == 3 else x).swapaxes(1, 2)
 
 
 class MetalOps:
@@ -56,6 +56,13 @@ class MetalOps:
     def linear(self, x, w: W4):
         args = (w.scales, w.biases, GROUP, BITS, x, w.packed)
         rows = prod(x.shape[:-1])
+        # Week 3 decode: one token per row. On M5, MLX 0.32.5 reuses a weight
+        # tile across these requests. Keep the course x4 kernel in metal-base.
+        if self.use_mpp and x.ndim == 3 and x.shape[1] == 1 and rows <= 16:
+            self.calls["batch_qmv_mlx"] += 1
+            return mx.quantized_matmul(
+                x, w.packed, w.scales, w.biases, transpose=True, group_size=GROUP, bits=BITS
+            )
         if rows <= 8:
             self.calls["gemv"] += 1
             return quantized_matvec_custom(*args, transpose_b=True)
@@ -74,10 +81,12 @@ class MetalOps:
         return tiny_llm_ext.rms_norm(x, scale.astype(x.dtype), eps)
 
     def rope(self, x, position, theta):
-        if x.ndim != 3 or x.shape[2] != 128 or x.dtype != mx.bfloat16:
-            raise ValueError("Qwen3 RoPE requires BF16 [tokens, heads, 128]")
+        if x.ndim not in (3, 4) or x.shape[-1] != 128 or x.dtype != mx.bfloat16:
+            raise ValueError("Qwen3 RoPE requires BF16 [..., tokens, heads, 128]")
         self.calls["rope"] += 1
-        return tiny_llm_ext.rope(x[None], _offset(position), x.shape[2], theta, False)[0]
+        if x.ndim == 4:
+            return tiny_llm_ext.rope(x, position, x.shape[-1], theta, False)
+        return tiny_llm_ext.rope(x[None], _offset(position), x.shape[-1], theta, False)[0]
 
     def activate(self, gate, up):
         self.calls["swiglu"] += 1
@@ -111,11 +120,16 @@ class MetalOps:
             ).astype(q.dtype)
         return out[0].transpose(1, 0, 2)
 
+    def decode(self, q, k, v, keys, values, table, lengths):
+        self.calls["batch_decode"] += 1
+        return prefill.decode(q, k, v, keys, values, table, lengths)
+
     def paged(self, q, metadata: PagedKvMetadata):
         """Week 3: prefill and decode read the same physical page pool."""
-        length = q.shape[0]
+        length = q.shape[-3]
         fast = (
             self.use_mpp
+            and q.ndim == 3
             and length >= 128
             and q.dtype == mx.bfloat16
             and q.shape[-1] == 128
@@ -140,5 +154,7 @@ class MetalOps:
             scale=q.shape[-1] ** -0.5,
             mask=metadata.mask,
             use_mpp=fast,
+            shared_pages=metadata.shared_pages,
+            pool_views=self.name == "metal",
         )
-        return out[0].transpose(1, 0, 2)
+        return out.swapaxes(1, 2) if q.ndim == 4 else out[0].transpose(1, 0, 2)

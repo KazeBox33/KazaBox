@@ -5,8 +5,9 @@ import hashlib
 import json
 import subprocess
 import sys
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 NATIVE = Path(__file__).resolve().parents[1] / "src/kazebox/extensions"
 
@@ -153,6 +154,45 @@ def worker(source, directory, engine, backend):
     print(json.dumps(results))
 
 
+def batch_worker(source, directory, engine, backend):
+    """Replay Week 3's public batch_generate, observing tokens before detokenization."""
+    if engine == "tinyllm":
+        from mlx_lm import load
+
+        cls = original_model_class(source)
+        from tiny_llm import batch
+
+        weights, tokenizer = load(str(directory))
+        model = cls(weights)
+    else:
+        from kazebox import batch, snapshot
+        from kazebox.backends.metal import MetalOps
+        from kazebox.extensions import tiny_llm_ext
+        from kazebox.models.qwen3 import Qwen3
+
+        check_extension(tiny_llm_ext, NATIVE)
+        model = Qwen3.load(directory, MetalOps(mode=backend))
+        tokenizer = snapshot.tokenizer(directory)
+    prompts = [
+        "Hello, this is",
+        "def fibonacci(n):\n    ",
+        "你好，介绍一下你自己。",
+        "A = 42\nB = 3\nC = A + B\nprint(",
+    ]
+    tokens = [[] for _ in prompts]
+    original = batch.Request.decode_done
+
+    def record(request, token, *args, **kwargs):
+        tokens[request.prompt_idx].append(token)
+        return original(request, token, *args, **kwargs)
+
+    with patch.object(batch.Request, "decode_done", record), redirect_stdout(None):
+        result = batch.batch_generate(model, tokenizer, prompts, 40, 2, 6)
+    if any(p.num_pages != p.num_free_pages for p in model.page_pools):
+        raise AssertionError(f"{engine} retained live KV pages")
+    print(json.dumps({"batch": {"tokens": tokens, "completion_order_and_text": result}}))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -160,6 +200,7 @@ def main():
     )
     parser.add_argument("--model", type=Path)
     parser.add_argument("--sources-only", action="store_true")
+    parser.add_argument("--batch", action="store_true", help="Replay the Week 3 batching loop")
     parser.add_argument(
         "--backend",
         choices=("metal-base", "metal-w4"),
@@ -170,7 +211,8 @@ def main():
     args = parser.parse_args()
     root = args.tinyllm.expanduser().resolve()
     if args.worker:
-        worker(root, args.model, args.worker, args.backend)
+        run = batch_worker if args.batch else worker
+        run(root, args.model, args.worker, args.backend)
         return
     compare_sources(root)
     if args.sources_only:
@@ -190,6 +232,7 @@ def main():
         str(directory),
         "--backend",
         args.backend,
+        *(["--batch"] if args.batch else []),
         "--worker",
     ]
     # Both libraries register the same MLX name. Never compare them in one process.
@@ -204,6 +247,13 @@ def main():
             for i, (a, b) in enumerate(zip(values, current[case][field], strict=True)):
                 if a != b:
                     raise AssertionError(f"{case} {field}[{i}] differs: {a} vs {b}")
+        if case == "batch":
+            order = [i for i, _ in expected["completion_order_and_text"]]
+            print(
+                f"Batch: {sum(map(len, expected['tokens']))} tokens and text match, "
+                f"completion order {order}; all pages released"
+            )
+            continue
         print(
             f"{case}: exact match for 37 prefill tensors, "
             f"{len(expected['logits'])} full logits vectors and {len(expected['tokens'])} tokens"

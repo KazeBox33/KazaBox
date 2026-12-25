@@ -1,17 +1,20 @@
-"""Single-sequence Qwen3. The model computes only the next-token distribution."""
+"""Qwen3: one next-token distribution per request, with or without a batch axis."""
 
 from collections.abc import Sequence
 from pathlib import Path
 
 import mlx.core as mx
 
+from kazebox.attention_metadata import AttentionMetadata
 from kazebox.cache import PAGE_SIZE, SessionState
+from kazebox.kv_cache import BatchingKvCache, PackedKvCache
 from kazebox.models.weights import Weights
 
 
 class Qwen3:
-    def __init__(self, weights: Weights, ops=None):
+    def __init__(self, weights: Weights, ops=None, *, fuse_prefill=False):
         self.weights = weights
+        self.fuse_prefill = fuse_prefill
         self.shape = weights.shape
         if ops is None:
             # Keep the native library out of the independent MLX control process.
@@ -26,8 +29,11 @@ class Qwen3:
             self.page_pools = [TinyKvPagedPool(PAGE_SIZE) for _ in self.weights.blocks]
 
     @classmethod
-    def load(cls, directory: Path, ops=None):
-        return cls(Weights.load(directory), ops)
+    def load(cls, directory: Path, ops=None, *, projections="off"):
+        if projections not in ("off", "decode", "all"):
+            raise ValueError("Expected projections=off, decode or all")
+        weights = Weights.load(directory, fuse_projections=projections != "off")
+        return cls(weights, ops, fuse_prefill=projections == "all")
 
     def create_kv_cache(self, capacity: int | None = None) -> SessionState:
         state = SessionState(self.shape, self.shape.limit if capacity is None else capacity)
@@ -79,26 +85,61 @@ class Qwen3:
             state.length += ids.size
         return scores
 
+    def forward_batch(
+        self, tokens: list[list[int]], cache: BatchingKvCache | PackedKvCache
+    ) -> mx.array:
+        """One logits row per slot. A packed batch can use different input lengths."""
+        if not tokens or len(tokens) != len(cache.slots) or not tokens[0]:
+            raise ValueError("Expected nonempty token rows matching the slots")
+        for row in tokens:
+            if not row or any(type(t) is not int or not 0 <= t < self.shape.vocab for t in row):
+                raise ValueError("Expected nonempty rows of valid token IDs")
+        ids = cache.prepare(self, tokens)
+        try:
+            scores = self._transform(ids, cache, None, False)
+        except BaseException:
+            for _, state in cache.active:
+                for layer in state.paged_layers:
+                    layer.rewind(layer.offset - state.length)
+            raise
+        for i, state in cache.active:
+            state.length += len(tokens[i])
+        return scores
+
     def _transform(self, ids, state, trace, cache_only):
         s, op = self.shape, self.ops
-        length = ids.size
-        position = 0 if state is None else state.length
+        batched = ids.ndim == 2
+        length = ids.shape[-1]
+        # Packing many tokens into [T, 1] is a prefill, not a T-way decode.
+        fuse = self.fuse_prefill or (length == 1 and not isinstance(state, PackedKvCache))
+        position = state.offsets if batched else (0 if state is None else state.length)
+        if not batched and state is not None and self.page_pools is not None:
+            step = AttentionMetadata([state], [length])
         x = op.embed(ids, self.weights.embedding)
         if trace is not None:
             trace.append(x)
         for index, block in enumerate(self.weights.blocks):
             a = op.rms(x, block.pre, s.eps)
-            q = op.linear(a, block.q).reshape(length, s.heads, s.dim)
-            k = op.linear(a, block.k).reshape(length, s.kv_heads, s.dim)
-            v = op.linear(a, block.v).reshape(length, s.kv_heads, s.dim)
+            if fuse and block.qkv is not None:
+                cuts = [s.heads * s.dim, (s.heads + s.kv_heads) * s.dim]
+                q, k, v = mx.split(op.linear(a, block.qkv), cuts, axis=-1)
+                v = mx.contiguous(v)  # Unlike Q/K, V doesn't go through RMSNorm.
+            else:
+                q, k, v = op.linear(a, block.q), op.linear(a, block.k), op.linear(a, block.v)
+            q = q.reshape(*ids.shape, s.heads, s.dim)
+            k = k.reshape(*ids.shape, s.kv_heads, s.dim)
+            v = v.reshape(*ids.shape, s.kv_heads, s.dim)
             q = op.rope(op.rms(q, block.q_norm, s.eps), position, s.theta)
             k = op.rope(op.rms(k, block.k_norm, s.eps), position, s.theta)
-            if state is not None and self.page_pools is not None:
+            if batched:
+                attended = state.attention(index, op, q, k, v)
+            elif state is not None and self.page_pools is not None:
                 metadata = state.paged_layers[index].update_and_fetch_paged(
                     k.transpose(1, 0, 2)[None],
                     v.transpose(1, 0, 2)[None],
                     mask_length=length,
                     mask="causal" if length > 1 else None,
+                    step=step,
                 )
                 attended = op.paged(q, metadata)
             else:
@@ -107,16 +148,22 @@ class Qwen3:
                     attended = op.paged(q, layer, state, position + length)
                 else:
                     attended = op.attention(q, k, v)
-            x = x + op.linear(attended.reshape(length, -1), block.out)
+            x = x + op.linear(attended.reshape(*ids.shape, -1), block.out)
 
             a = op.rms(x, block.post, s.eps)
-            hidden = op.activate(op.linear(a, block.gate), op.linear(a, block.up))
+            if fuse and block.gate_up is not None:
+                gate, up = mx.split(op.linear(a, block.gate_up), 2, axis=-1)
+            else:
+                gate, up = op.linear(a, block.gate), op.linear(a, block.up)
+            hidden = op.activate(gate, up)
             x = x + op.linear(hidden, block.down)
             if trace is not None:
                 trace.append(x)
 
         scores = None
         if not cache_only:
-            last = op.rms(x[-1:], self.weights.norm, s.eps)
-            scores = op.linear(last, self.weights.embedding)[0]
+            if isinstance(state, PackedKvCache):
+                x = x[state.last]
+            last = op.rms(x[..., -1:, :], self.weights.norm, s.eps)
+            scores = op.linear(last, self.weights.embedding)[..., 0, :]
         return scores

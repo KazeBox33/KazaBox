@@ -7,11 +7,10 @@ from typing import TYPE_CHECKING
 import mlx.core as mx
 
 from kazebox.models.weights import Shape
+from kazebox.scheduler import PAGE_SIZE
 
 if TYPE_CHECKING:
     from kazebox.paged_kv_cache import TinyKvPagedCache, TinyKvPagedPool
-
-PAGE_SIZE = 128
 
 
 @dataclass

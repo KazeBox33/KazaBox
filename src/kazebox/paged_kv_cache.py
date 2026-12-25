@@ -15,6 +15,7 @@ class PagedKvMetadata:
     context_lens: mx.array
     page_size: int
     mask: mx.array | str | None = None
+    shared_pages: frozenset[int] = frozenset()
 
 
 class TinyKvPagedPool:
@@ -24,6 +25,7 @@ class TinyKvPagedPool:
         if type(page_size) is not int or page_size <= 0:
             raise ValueError("page_size must be a positive integer")
         self.page_size = page_size
+        self.growth_limit = None
         self._clear()
 
     def _clear(self) -> None:
@@ -31,6 +33,8 @@ class TinyKvPagedPool:
         self._num_pages = 0
         # An ordered set gives both LIFO reuse and constant-time double-free checks.
         self._free: dict[int, None] = {}
+        # A newly allocated page has one owner. Only shared, full pages need a counter.
+        self._shared: dict[int, int] = {}
         self.reused_page_allocations = 0
         self.storage_growths = 0
         self.copied_pages_on_growth = 0
@@ -98,6 +102,9 @@ class TinyKvPagedPool:
         capacity = max(4, self.capacity * 2)
         while capacity < required:
             capacity *= 2
+        if self.growth_limit is not None:
+            # The scheduler limits live pages. Do not round its budget up to a power of two.
+            capacity = max(required, min(capacity, self.growth_limit))
         shape = (capacity, key.shape[1], self.page_size, key.shape[3])
         keys = mx.zeros(shape, dtype=key.dtype)
         values = mx.zeros(shape, dtype=key.dtype)
@@ -116,6 +123,8 @@ class TinyKvPagedPool:
         value: mx.array,
     ) -> None:
         self._check_live(page_id)
+        if page_id in self._shared:
+            raise ValueError("Shared prefix pages are read-only")
         self.validate_chunk(key, value)
         if type(start) is not int or start < 0 or start + key.shape[2] > self.page_size:
             raise ValueError("write must fit within a single page")
@@ -129,8 +138,20 @@ class TinyKvPagedPool:
             tiny_llm_ext.paged_cache_update(values, mx.contiguous(value), page_id, start),
         )
 
+    def retain_page(self, page_id: int) -> None:
+        self._check_live(page_id)
+        self._shared[page_id] = self._shared.get(page_id, 1) + 1
+
+    def is_shared(self, page_id: int) -> bool:
+        return page_id in self._shared
+
     def free_page(self, page_id: int) -> None:
         self._check_live(page_id)
+        if page_id in self._shared:
+            self._shared[page_id] -= 1
+            if self._shared[page_id] == 1:
+                del self._shared[page_id]
+            return
         self._free[page_id] = None
 
     def reset(self) -> None:
@@ -141,6 +162,12 @@ class TinyKvPagedPool:
     def materialize(self) -> None:
         if self._storage is not None:
             mx.eval(*self._storage)
+
+    def decode(self, op, q, k, v, table, lengths):
+        """Keep the scatter in the dependency chain for the next MLX evaluation."""
+        out, keys, values = op.decode(q, k, v, *self._storage, table, lengths)
+        self._storage = keys, values
+        return out
 
     def metadata(
         self, table: mx.array, lengths: mx.array, mask: mx.array | str | None
@@ -155,6 +182,7 @@ class TinyKvPagedPool:
             lengths,
             self.page_size,
             mask,
+            frozenset(self._shared),
         )
 
     @contextmanager
@@ -194,25 +222,32 @@ class TinyKvPagedCache:
     def key_values(self) -> tuple[mx.array, mx.array] | None:
         return self.gather_dense() if self.offset else None
 
+    def reserve_tail(self, count: int) -> tuple[int, int, int]:
+        """Reserve at most the space left on this page. Caller owns the transaction."""
+        if not self.page_ids or self.page_lens[-1] == self.page_size:
+            self.page_ids.append(self.pool.allocate_page())
+            self.page_lens.append(0)
+        page = self.page_ids[-1]
+        if page in self.pool._shared:
+            raise ValueError("Shared prefix pages are read-only")
+        start = self.page_lens[-1]
+        take = min(self.page_size - start, count)
+        self.page_lens[-1] += take
+        self.offset += take
+        return page, start, take
+
     def _append(self, key: mx.array, value: mx.array) -> None:
         cursor = 0
         while cursor < key.shape[2]:
-            if not self.page_ids or self.page_lens[-1] == self.page_size:
-                self.page_ids.append(self.pool.allocate_page())
-                self.page_lens.append(0)
-
             # cursor indexes the incoming chunk; start indexes the current tail page.
-            start = self.page_lens[-1]
-            take = min(self.page_size - start, key.shape[2] - cursor)
+            page, start, take = self.reserve_tail(key.shape[2] - cursor)
             self.pool.write_page_slice(
-                self.page_ids[-1],
+                page,
                 start,
                 key[:, :, cursor : cursor + take, :],
                 value[:, :, cursor : cursor + take, :],
             )
-            self.page_lens[-1] += take
             cursor += take
-        self.offset += cursor
 
     def gather_dense(self) -> tuple[mx.array, mx.array]:
         if not self.page_ids:
@@ -261,21 +296,37 @@ class TinyKvPagedCache:
         value: mx.array,
         mask_length: int | None = None,
         mask: mx.array | str | None = None,
+        *,
+        step=None,
+        slot=0,
     ) -> PagedKvMetadata:
         self.pool.validate_chunk(key, value)
         with self.pool.append_transaction([self]):
             self._append(key, value)
+            if step is not None:
+                return step.single(self, slot, mask)
             return self.paged_metadata(mask=mask)
 
     def materialize(self) -> None:
         self.pool.materialize()
+
+    def reuse_page(self, page_id: int):
+        if self.offset % self.page_size:
+            raise ValueError("A prefix must end at a page boundary")
+        self.pool.retain_page(page_id)
+        self.page_ids.append(page_id)
+        self.page_lens.append(self.page_size)
+        self.offset += self.page_size
 
     def rewind(self, n: int):
         if type(n) is not int or not 0 <= n <= self.offset:
             raise ValueError("rewind length must be between zero and the cache length")
         if n == 0:
             return
-        self.offset -= n
+        end = self.offset - n
+        if end % self.page_size and self.page_ids[end // self.page_size] in self.pool._shared:
+            raise ValueError("Cannot rewind into a shared prefix page")
+        self.offset = end
         keep = (self.offset + self.page_size - 1) // self.page_size
         while self.num_pages > keep:
             self.pool.free_page(self.page_ids.pop())

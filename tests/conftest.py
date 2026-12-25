@@ -1,15 +1,13 @@
 import json
 
-import mlx.core as mx
 import pytest
-
-from kazebox.backends.mlx import MLXOps
-from kazebox.models.qwen3 import Qwen3
 
 
 @pytest.fixture(scope="session")
 def mini_dir(tmp_path_factory):
     """A real W4/G128 checkpoint with two blocks and two query heads per KV head."""
+    import mlx.core as mx
+
     path = tmp_path_factory.mktemp("checkpoint")
     config = {
         "model_type": "qwen3",
@@ -62,4 +60,7 @@ def mini_dir(tmp_path_factory):
 
 @pytest.fixture(scope="session")
 def mini(mini_dir):
+    from kazebox.backends.mlx import MLXOps
+    from kazebox.models.qwen3 import Qwen3
+
     return Qwen3.load(mini_dir, MLXOps())

@@ -1,0 +1,156 @@
+"""Wall-clock CUDA inference through the public scheduler; never time a single kernel as tok/s."""
+
+import argparse
+import json
+from statistics import median
+from time import perf_counter
+
+import torch
+
+from benchmarks.common import cuda_prompts
+from benchmarks.local_tasks import TASKS
+from kazebox import LLM, SamplingParams
+from kazebox.cli import encode
+
+
+def check_tasks(llm):
+    """Submit different lengths together. Let EOS retire rows and admit queued requests."""
+    engine = llm.engine
+    engine.blocks.clear()
+    rows = [encode(llm.tokenizer, task.prompt, model_id=llm.model_id) for task in TASKS]
+    outputs = llm.generate(rows, SamplingParams(48))
+    results = [task.assess(out.text) for task, out in zip(TASKS, outputs, strict=True)]
+    print(
+        json.dumps(
+            {
+                "tasks": len(outputs),
+                "match": sum(t["match"] for t in results),
+                "exact": sum(t["exact"] for t in results),
+                "finished_eos": sum(out.finish_reason == "eos" for out in outputs),
+                "active_pages": engine.blocks.used,
+                "failures": [r for r in results if not r["match"]],
+            },
+            ensure_ascii=False,
+        ),
+        flush=True,
+    )
+    if engine.has_unfinished_requests() or engine.blocks.used:
+        raise RuntimeError("A completed request retained an active slot")
+
+
+def trial(engine, rows, output):
+    params = SamplingParams(output, ignore_eos=True)
+    generated, timestamps = {}, {}
+    hits = engine.blocks.hits
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    start = perf_counter()
+    for row in rows:
+        key = engine.add_request(row, params)
+        generated[key] = []
+        timestamps[key] = []
+    while engine.has_unfinished_requests():
+        for event in engine.step():
+            timestamps[event.request_id].append(perf_counter())
+            generated[event.request_id].append(event.token_id)
+    torch.cuda.synchronize()
+    end = perf_counter()
+    times = list(timestamps.values())
+    assert all(len(t) == output for t in times)
+    decode = [(output - 1) / (t[-1] - t[0]) for t in times]
+    return {
+        "ttft_ms": median([t[0] - start for t in times]) * 1000,
+        "last_ttft_ms": max(t[0] - start for t in times) * 1000,
+        "decode_per_request": median(decode),
+        "total_tps": len(rows) * output / (end - start),
+        "prefix_hits": engine.blocks.hits - hits,
+        "peak_gib": torch.cuda.max_memory_allocated() / 2**30,
+        "reserved_gib": torch.cuda.max_memory_reserved() / 2**30,
+    }, list(generated.values())
+
+
+def benchmark(args):
+    start = perf_counter()
+    with LLM(
+        args.model,
+        backend="cuda",
+        max_num_seqs=max(args.batch),
+        max_num_batched_tokens=args.chunk,
+        max_context=args.context,
+        enable_prefix_caching=args.prefix,
+        cuda_graphs=not args.eager,
+        warm_ple=not args.cold_ple,
+    ) as llm:
+        engine = llm.engine
+        model = engine.model
+        torch.cuda.synchronize()
+        print(
+            json.dumps(
+                {
+                    "gpu": torch.cuda.get_device_name(),
+                    "torch": torch.__version__,
+                    "cuda": torch.version.cuda,
+                    "weights_gib": model.weight_bytes / 2**30,
+                    "projections_gib": getattr(model, "cached_bytes", 0) / 2**30,
+                    "pool_gib": model.pool.nbytes / 2**30,
+                    "load_and_setup_s": perf_counter() - start,
+                    "revision": model.revision,
+                    "chunk": args.chunk,
+                    "context": args.context,
+                    "prefix": args.prefix,
+                    "graphs": model.graphs,
+                }
+            ),
+            flush=True,
+        )
+        if args.tasks:
+            check_tasks(llm)
+            return
+        for length in args.length:
+            for n in args.batch:
+                rows = cuda_prompts(llm.tokenizer, n, length, args.mixed_code)
+                engine.blocks.clear()
+                cold, expected = trial(engine, rows, args.output)
+                runs = []
+                for _ in range(args.repeat):
+                    stats, tokens = trial(engine, rows, args.output)
+                    if tokens != expected:
+                        raise AssertionError("Greedy tokens changed on an identical replay")
+                    runs.append(stats)
+                print(
+                    json.dumps(
+                        {
+                            "input": [len(row) for row in rows] if args.mixed_code else length,
+                            "batch": n,
+                            "output": args.output,
+                            "first_run_ttft_ms": round(cold["ttft_ms"], 3),
+                            "repeats": len(runs),
+                            **{k: round(median(r[k] for r in runs), 3) for k in runs[0]},
+                        }
+                    ),
+                    flush=True,
+                )
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--model", default="Qwen4-35B-A3B-4bit")
+    p.add_argument("--length", type=int, nargs="+", default=[128, 1024])
+    p.add_argument("--batch", type=int, nargs="+", default=[1, 2, 4])
+    p.add_argument("--output", type=int, default=128)
+    p.add_argument("--context", type=int, default=4096)
+    p.add_argument("--chunk", type=int, default=1024)
+    p.add_argument("--repeat", type=int, default=3)
+    p.add_argument("--eager", action="store_true")
+    p.add_argument("--prefix", action="store_true")
+    p.add_argument("--cold-ple", action="store_true")
+    p.add_argument(
+        "--mixed-code", action="store_true", help="Different source files, variable lengths"
+    )
+    p.add_argument(
+        "--tasks", action="store_true", help="Run the 18 local chat checks instead of timing"
+    )
+    args = p.parse_args()
+    if args.output < 2 or args.repeat < 1 or min(args.batch) < 1:
+        p.error("Need at least two generated tokens, one request and one timed run")
+    benchmark(args)

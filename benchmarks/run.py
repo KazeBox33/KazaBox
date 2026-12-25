@@ -14,6 +14,7 @@ from time import perf_counter
 
 import mlx.core as mx
 
+from benchmarks.common import fixed_input, swap_pages
 from kazebox import snapshot
 from kazebox.backends.mlx import MLXOps
 from kazebox.engine import Generation, generate
@@ -21,25 +22,6 @@ from kazebox.models.qwen3 import Qwen3
 
 BACKENDS = ("metal", "mlx", "mlx-lm")
 PREFILL_CONTROLS = ("metal-base", "metal-w4")
-
-
-def fixed_input(tokenizer, length: int) -> list[int]:
-    """Synthetic code context with a fixed suffix, not a quality benchmark."""
-
-    def encode(text):
-        return tokenizer.encode(text, add_special_tokens=False).ids
-
-    suffix = encode(
-        "\n# Write a Python function to run all the checks above.\ndef run_checks(x):\n"
-    )
-    if length <= len(suffix):
-        raise ValueError(f"Use at least {len(suffix) + 1} input tokens")
-    ids = []
-    i = 0
-    while len(ids) < length - len(suffix):
-        ids.extend(encode(f"def check_{i}(x):\n    return (x + {i}) % {i + 2} != 0\n\n"))
-        i += 1
-    return ids[: length - len(suffix)] + suffix
 
 
 def native_generate(model, ids, count):
@@ -77,17 +59,6 @@ def tinyllm_generate(model, ids, count):
 
 def digest(ids):
     return hashlib.sha256(json.dumps(list(ids), separators=(",", ":")).encode()).hexdigest()
-
-
-def swap_pages():
-    """System-wide page counters, not I/O attributed to this model."""
-    stats = subprocess.check_output(["vm_stat"], text=True)
-    return {
-        field: int(value.strip().rstrip("."))
-        for line in stats.splitlines()
-        for field, _, value in [line.partition(":")]
-        if field in ("Swapins", "Swapouts")
-    }
 
 
 def worker(args):

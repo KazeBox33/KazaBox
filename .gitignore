@@ -6,6 +6,7 @@
 /models/
 /.cache/
 *.safetensors
+*.rows
 *.gguf
 *.bin
 *.npy

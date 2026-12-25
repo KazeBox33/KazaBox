@@ -17,10 +17,11 @@ mlx_build_metallib(
   TARGET kazebox_prefill_metallib
   TITLE kazebox_prefill
   SOURCES ${CMAKE_CURRENT_LIST_DIR}/w4.metal ${CMAKE_CURRENT_LIST_DIR}/paged.metal
+          ${CMAKE_CURRENT_LIST_DIR}/batch.metal
   INCLUDE_DIRS ${MLX_INCLUDE_DIRS}
   DEPLOYMENT_TARGET 26.2
   OUTPUT_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY})
 
-nanobind_add_module(_prefill NB_STATIC NB_DOMAIN mlx prefill.cpp)
+nanobind_add_module(_prefill NB_STATIC NB_DOMAIN mlx prefill.cpp batch.cpp rows.cpp)
 target_link_libraries(_prefill PRIVATE mlx)
 add_dependencies(_prefill kazebox_prefill_metallib)

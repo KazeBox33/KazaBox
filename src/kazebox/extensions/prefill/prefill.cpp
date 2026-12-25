@@ -119,7 +119,12 @@ mx::array paged(const mx::array& q, const mx::array& keys, const mx::array& valu
 
 }  // namespace
 
+void bind_batch(nanobind::module_& m);
+void bind_rows(nanobind::module_& m);
+
 NB_MODULE(_prefill, m) {
+    bind_batch(m);
+    bind_rows(m);
     m.def("load_library", [](const char* path) {
         auto& device = mx::metal::device(mx::Device(mx::Device::gpu));
         if (!device.mtl_device()->supportsFamily(MTL::GPUFamilyApple10)) return false;

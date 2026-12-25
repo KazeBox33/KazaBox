@@ -29,3 +29,18 @@ def test_pinned_hf_cache(monkeypatch, tmp_path):
     (directory / "model-0002.safetensors").touch()
     with pytest.raises(ValueError, match="shards"):
         snapshot.verify(directory)
+
+
+def test_unsupported_cache_hint_still_verifies_large_files(tmp_path, monkeypatch):
+    def unavailable(*_):
+        raise OSError("cache hint unsupported")
+
+    monkeypatch.setattr(snapshot.fcntl, "F_NOCACHE", 48, raising=False)
+    monkeypatch.setattr(snapshot.fcntl, "fcntl", unavailable)
+    for name in snapshot.SHA256:
+        (tmp_path / name).touch()
+        monkeypatch.setitem(snapshot.SHA256, name, hashlib.sha256(b"").hexdigest())
+    snapshot.verify(tmp_path)
+    (tmp_path / "model.safetensors").write_bytes(b"wrong")
+    with pytest.raises(ValueError, match="model.safetensors"):
+        snapshot.verify(tmp_path)

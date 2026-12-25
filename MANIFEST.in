@@ -2,6 +2,7 @@ include src/kazebox/extensions/CMakeLists.txt
 include src/kazebox/extensions/bindings.cpp
 recursive-include src/kazebox/extensions/src *.cpp *.h *.metal
 recursive-include src/kazebox/extensions/prefill CMakeLists.txt *.cpp *.metal
+recursive-include src/kazebox/cuda/csrc *.cu *.cuh
 recursive-include benchmarks *.py
 recursive-include tests *.py
 recursive-include docs *.md

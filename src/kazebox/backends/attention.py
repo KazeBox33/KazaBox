@@ -74,6 +74,8 @@ def paged_attention(
     mask: mx.array | str | None = None,
     *,
     use_mpp: bool = False,
+    shared_pages: frozenset[int] = frozenset(),
+    pool_views: bool = False,
 ) -> mx.array:
     """Read paged K/V directly through the request-local block table."""
     if query.ndim != 4:
@@ -123,7 +125,7 @@ def paged_attention(
     # Validate page ownership and live lengths before passing metadata to Metal.
     context_values = context_lens.tolist()
     block_rows = block_table.tolist()
-    live_page_ids: set[int] = set()  # 记录本次batch 中已经使用的物理页号
+    live_page_ids = {}
     for batch_idx, (context_len, row) in enumerate(zip(context_values, block_rows, strict=True)):
         if context_len < 0:
             raise ValueError(f"context_lens[{batch_idx}] must be nonnegative")
@@ -134,13 +136,21 @@ def paged_attention(
             if logical_page < live_pages:
                 if page_id < 0 or page_id >= page_count:
                     raise ValueError(f"live page id {page_id} is outside page storage")
-                if page_id in live_page_ids:
+                # Across rows only the same complete, read-only prefix can be shared.
+                full = (logical_page + 1) * page_size <= context_len
+                if page_id in live_page_ids and not (
+                    page_id in shared_pages and full and live_page_ids[page_id] == logical_page
+                ):
                     raise ValueError(f"live page id {page_id} is aliased")
-                live_page_ids.add(page_id)
+                live_page_ids[page_id] = logical_page if full else -1
             elif page_id != -1:
                 raise ValueError("unused block_table entries must be -1")
         if 0 < context_len < length:
             raise ValueError("an active context must be at least as long as the query")
+    # A pool slice is already row-contiguous. Asking MLX to compact a short
+    # view of a larger allocation can copy the entire live cache on every step.
+    if not pool_views:
+        key_pages, value_pages = mx.contiguous(key_pages), mx.contiguous(value_pages)
     factor = dim**-0.5 if scale is None else float(scale)
     if use_mpp:
         if not prefill.SUPPORTED or batch != 1 or mask != "causal" or factor != dim**-0.5:
@@ -151,8 +161,8 @@ def paged_attention(
         # write the same layout for out_proj. No dense KV gather or Q copy.
         out = prefill.paged(
             mx.contiguous(query[0].transpose(1, 0, 2)),
-            mx.contiguous(key_pages),
-            mx.contiguous(value_pages),
+            key_pages,
+            value_pages,
             mx.contiguous(block_table),
             context_values[0],
         )
@@ -160,8 +170,8 @@ def paged_attention(
     q = mx.contiguous(query.reshape(batch * query_heads, length, dim))  # 调整 shape
     result = tiny_llm_ext.paged_attention(
         q,
-        mx.contiguous(key_pages),
-        mx.contiguous(value_pages),
+        key_pages,
+        value_pages,
         mx.contiguous(block_table),
         mx.contiguous(context_lens),
         factor,
