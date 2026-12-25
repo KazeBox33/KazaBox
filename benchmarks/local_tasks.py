@@ -76,8 +76,8 @@ TASKS = [
 ]
 
 
-def unseen(tokenizer, run, batch, output):
-    """Two warm-up questions, then 16 new questions once each. Time fixed output budgets."""
+def unseen(tokenizer, run, batch, output, *, queued=False):
+    """Two warm-ups, then 16 new questions in fixed bursts or one queue with EOS."""
     from statistics import median
 
     from benchmarks.common import token_digest
@@ -90,22 +90,29 @@ def unseen(tokenizer, run, batch, output):
     for i in range(2):
         run([rows[i]], i)
     generated, measurements = [], []
-    for start in range(2, len(rows), batch):
-        metrics, ids = run(rows[start : start + batch], start)
-        if len(ids) != batch or any(len(row) != output for row in ids):
+    burst = len(rows) - 2 if queued else batch
+    for start in range(2, len(rows), burst):
+        metrics, ids = run(rows[start : start + burst], start)
+        if len(ids) != burst or any(not 1 <= len(row) <= output for row in ids):
             raise ValueError("Expected a complete held-out burst")
+        if not queued and any(len(row) != output for row in ids):
+            raise ValueError("Fixed workload stopped early")
         generated.extend(ids)
         measurements.append(metrics)
     answers, visible = [], []
     eos = 0
     for task, ids in zip(TASKS[2:], generated, strict=True):
-        end = next((i for i, tok in enumerate(ids) if tok in (248044, 248046)), output)
-        eos += end < output
+        end = next((i for i, tok in enumerate(ids) if tok in (248044, 248046)), len(ids))
+        eos += end < len(ids)
+        if queued and ((len(ids) < output and end == len(ids)) or end < len(ids) - 1):
+            raise ValueError("Chat must stop on its first EOS or at the output limit")
         visible.append(ids[:end])
         answers.append(task.assess(tokenizer.decode(ids[:end])))
-    elapsed = sum(batch * output / m["total_tps"] for m in measurements)
+    tokens = sum(map(len, generated))
+    elapsed = sum((tokens if queued else batch * output) / m["total_tps"] for m in measurements)
+    decode = [m["decode_per_request"] for m in measurements if m["decode_per_request"] is not None]
     return {
-        "workload": "unseen",
+        "workload": "queued" if queued else "unseen",
         "batch": batch,
         "output": output,
         "questions": len(answers),
@@ -116,10 +123,13 @@ def unseen(tokenizer, run, batch, output):
         "match": sum(t["match"] for t in answers),
         "eos": eos,
         "failures": [i for i, t in enumerate(answers) if not t["match"]],
-        "total_tps": round(len(generated) * output / elapsed, 3),
+        "generated_tokens": tokens,
+        "elapsed_s": round(elapsed, 3),
+        "total_tps": round(tokens / elapsed, 3),
+        **({"median_finish_ms": round(measurements[0]["median_finish_ms"], 3)} if queued else {}),
         "median_burst_ttft_ms": round(median(m["ttft_ms"] for m in measurements), 3),
         "last_ttft_ms": round(max(m["last_ttft_ms"] for m in measurements), 3),
-        "decode_per_request": round(median(m["decode_per_request"] for m in measurements), 3),
+        "decode_per_request": round(median(decode), 3) if decode else None,
         **{
             key: round(sum(m[key] for m in measurements), 1)
             for key in ("expert_file_mib", "expert_upload_mib", "expert_demote_mib")

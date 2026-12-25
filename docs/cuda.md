@@ -70,6 +70,8 @@ python -m benchmarks.cuda_vllm --model Qwen/Qwen4-35B-A3B --offload 45 --memory 
 
 `--unseen` 用两题预热，再顺序发送 16 道不同的本地小题，每题一次。为固定工作量，计时忽略 EOS，检查答案只取首次 EOS 前的文本。吞吐按所有测量批的总耗时计算。固定合成负载则将 `--unseen --batch 4 --output 16` 换成 `--length 32 128 --batch 1 4 --output 32 --repeat 3`。默认检测重复回放输出一致性；若 vLLM 不一致，`--report-divergence` 仅用于定位差异，不能当作通过。
 
+要测排队和实际停止，将上面的参数换成 `--queued --batch 4 --output 48`。预热两题后一次提交 16 道新题，最多 4 条同时运行，到 EOS 或 48 个 token 后补位。中位首 token 等待时间包含排队。总吞吐只计引擎实际返回的 token（包括 EOS）；两边输出长度可能不同，因此还要比较整队完成时间。两种问答模式都只发一次新题，重复测量请重启进程。
+
 ## 先看这条链
 
 ```text

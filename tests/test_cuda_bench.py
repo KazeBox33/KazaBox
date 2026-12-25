@@ -81,3 +81,38 @@ def test_held_out_prompts_are_unique_and_score_only_before_eos():
     assert result["before_eos_hash"] == token_digest([[i] for i in range(2, 18)])
     with pytest.raises(ValueError, match="divides"):
         unseen(tokenizer, run, 3, 3)
+
+
+def test_queued_chat_counts_only_returned_tokens_and_accounts_for_waiting():
+    from benchmarks.local_tasks import TASKS, unseen
+
+    calls = []
+    tokenizer = SimpleNamespace(
+        encode=lambda s, **_: SimpleNamespace(ids=list(s.encode())),
+        decode=lambda ids: TASKS[ids[0]].expected if ids else "",
+    )
+
+    def run(rows, offset):
+        calls.append((offset, len(rows)))
+        outputs = [[i, 248046] if i % 2 else [i, 1, 2] for i in range(offset, offset + len(rows))]
+        timestamps = [[offset + i + t for t in range(len(seq))] for i, seq in enumerate(outputs)]
+        return timing(0, 20, timestamps, None), outputs
+
+    result = unseen(tokenizer, run, 4, 3, queued=True)
+    assert calls == [(0, 1), (1, 1), (2, 16)]
+    assert result["match"] == 16 and result["eos"] == 8
+    assert result["total_tps"] == 2 and result["generated_tokens"] == 40
+    assert result["elapsed_s"] == 20 and result["median_finish_ms"] == 11000
+    assert result["median_burst_ttft_ms"] == 9500
+    assert timing(0, 4, [[1], [3]], None)["decode_per_request"] is None
+    with pytest.raises(ValueError, match="Every chat"):
+        timing(0, 4, [[], [1]], None)
+
+
+@pytest.mark.parametrize("ids", [[248046, 1], [1, 2], [1, 248044, 2]])
+def test_queued_chat_rejects_early_stop_or_tokens_after_eos(ids):
+    from benchmarks.local_tasks import unseen
+
+    tokenizer = SimpleNamespace(encode=lambda s, **_: SimpleNamespace(ids=list(s.encode())))
+    with pytest.raises(ValueError, match="first EOS"):
+        unseen(tokenizer, lambda rows, _: ({}, [ids] * len(rows)), 4, 3, queued=True)

@@ -10,7 +10,7 @@ from benchmarks.local_tasks import unseen
 from kazebox import snapshot
 
 
-def trial(engine, prompts, params, run):
+def trial(engine, prompts, params, run, *, queued=False):
     # Native engine.step, no HTTP, template work or detokenization in the timer.
     responses = {f"{run}-{i}": ([], []) for i in range(len(prompts))}
     start = perf_counter()
@@ -27,7 +27,7 @@ def trial(engine, prompts, params, run):
                 tokens.extend(delta)
     end = perf_counter()
     rows, timestamps = zip(*responses.values(), strict=True)
-    return timing(start, end, timestamps, params.max_tokens), list(rows)
+    return timing(start, end, timestamps, None if queued else params.max_tokens), list(rows)
 
 
 def benchmark(args):
@@ -78,16 +78,18 @@ def benchmark(args):
     params = vllm.SamplingParams(
         temperature=0,
         max_tokens=args.output,
-        ignore_eos=True,
+        ignore_eos=not args.queued,
+        stop_token_ids=[248044, 248046] if args.queued else None,
         detokenize=False,
         output_kind=RequestOutputKind.DELTA,
     )
-    if args.unseen:
+    if args.unseen or args.queued:
 
         def run(rows, tag):
-            return trial(llm.llm_engine, rows, params, tag)
+            return trial(llm.llm_engine, rows, params, tag, queued=args.queued)
 
-        print(json.dumps(unseen(tokenizer, run, args.batch[0], args.output)), flush=True)
+        stats = unseen(tokenizer, run, args.batch[0], args.output, queued=args.queued)
+        print(json.dumps(stats), flush=True)
         return
     for length in args.length:
         for n in args.batch:
@@ -146,10 +148,12 @@ if __name__ == "__main__":
         help="Diagnostic only: report [repeat, request, first changed token] instead of failing",
     )
     p.add_argument("--mixed-code", action="store_true")
-    p.add_argument("--unseen", action="store_true", help="16 held-out local chat questions")
+    chat = p.add_mutually_exclusive_group()
+    chat.add_argument("--unseen", action="store_true", help="16 held-out local chat questions")
+    chat.add_argument("--queued", action="store_true", help="Queue 16 questions and stop at EOS")
     args = p.parse_args()
-    if args.unseen and (len(args.batch) != 1 or args.mixed_code):
-        p.error("--unseen needs one batch size and no other workload")
+    if (args.unseen or args.queued) and (len(args.batch) != 1 or args.mixed_code):
+        p.error("Chat needs one batch size and no other workload")
     if args.output < 2 or args.repeat < 1 or min(args.batch) < 1:
         p.error("Need at least two generated tokens, one request and one timed run")
     benchmark(args)

@@ -38,8 +38,8 @@ def check_tasks(llm):
         raise RuntimeError("A completed request retained an active slot")
 
 
-def trial(engine, rows, output):
-    params = SamplingParams(output, ignore_eos=True)
+def trial(engine, rows, output, *, queued=False):
+    params = SamplingParams(output, ignore_eos=not queued)
     generated, timestamps = {}, {}
     tier = getattr(engine.model, "tier", None)
     before = tier.metrics() if tier else None
@@ -61,7 +61,7 @@ def trial(engine, rows, output):
     times = list(timestamps.values())
     stats = {
         "shared_prefix_steps": engine.scheduler.shared_prefix_steps - shared,
-        **timing(start, end, times, output),
+        **timing(start, end, times, None if queued else output),
         "prefix_hits": engine.blocks.hits - hits,
         "peak_gib": torch.cuda.max_memory_allocated() / 2**30,
         "reserved_gib": torch.cuda.max_memory_reserved() / 2**30,
@@ -132,12 +132,13 @@ def benchmark(args):
             ),
             flush=True,
         )
-        if args.unseen:
+        if args.unseen or args.queued:
 
             def run(rows, _):
-                return trial(engine, rows, args.output)
+                return trial(engine, rows, args.output, queued=args.queued)
 
-            print(json.dumps(unseen(llm.tokenizer, run, args.batch[0], args.output)), flush=True)
+            stats = unseen(llm.tokenizer, run, args.batch[0], args.output, queued=args.queued)
+            print(json.dumps(stats), flush=True)
             return
         if args.tasks:
             check_tasks(llm)
@@ -177,7 +178,9 @@ def benchmark(args):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--unseen", action="store_true", help="16 held-out local chat questions")
+    chat = p.add_mutually_exclusive_group()
+    chat.add_argument("--unseen", action="store_true", help="16 held-out local chat questions")
+    chat.add_argument("--queued", action="store_true", help="Queue 16 questions and stop at EOS")
     p.add_argument("--model", default="Qwen4-35B-A3B-4bit")
     p.add_argument("--length", type=int, nargs="+", default=[128, 1024])
     p.add_argument("--batch", type=int, nargs="+", default=[1, 2, 4])
@@ -204,10 +207,10 @@ if __name__ == "__main__":
         "--tasks", action="store_true", help="Run the 18 local chat checks instead of timing"
     )
     args = p.parse_args()
-    if args.unseen and (
+    if (args.unseen or args.queued) and (
         len(args.batch) != 1 or args.tasks or args.prefix or args.shared_prefix or args.mixed_code
     ):
-        p.error("--unseen needs one batch size and no other workload or prefix cache")
+        p.error("Chat needs one batch size and no other workload or prefix cache")
     if args.shared_prefix and args.mixed_code:
         p.error("Use the fixed inputs to measure shared prefixes")
     if args.output < 2 or args.repeat < 1 or min(args.batch) < 1:

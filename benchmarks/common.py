@@ -76,6 +76,18 @@ def token_digest(rows):
 
 def timing(start, end, timestamps, output):
     """Median request latency, decode excluding its first token, and whole-burst goodput."""
+    if output is None:
+        if not timestamps or not all(timestamps):
+            raise ValueError("Every chat request must return at least one token")
+        tokens = sum(map(len, timestamps))
+        decode = [(len(t) - 1) / (t[-1] - t[0]) for t in timestamps if len(t) > 1]
+        return {
+            "ttft_ms": median(t[0] - start for t in timestamps) * 1000,
+            "last_ttft_ms": max(t[0] - start for t in timestamps) * 1000,
+            "median_finish_ms": median(t[-1] - start for t in timestamps) * 1000,
+            "decode_per_request": median(decode) if decode else None,
+            "total_tps": tokens / (end - start),
+        }
     if output < 2 or not timestamps or any(len(t) != output for t in timestamps):
         raise ValueError("Expected the requested number of tokens from every request")
     return {
