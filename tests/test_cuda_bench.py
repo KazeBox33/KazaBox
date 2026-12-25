@@ -78,5 +78,6 @@ def test_held_out_prompts_are_unique_and_score_only_before_eos():
     assert len(seen) == len(set(seen)) == 18
     assert result["questions"] == result["match"] == result["eos"] == 16
     assert result["total_tps"] == 4
+    assert result["before_eos_hash"] == token_digest([[i] for i in range(2, 18)])
     with pytest.raises(ValueError, match="divides"):
         unseen(tokenizer, run, 3, 3)

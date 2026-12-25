@@ -207,6 +207,6 @@ class Layer:
 
     def __call__(self, x, pool, batch):
         mixed, gates = self.in_mix(x)
-        x = Mixer.inject(x, self.attn(mixed, pool, batch), gates)
+        x = Mixer.inject(x, batch.apply(self.attn, pool, mixed), gates)
         mixed, gates = self.out_mix(x)
         return Mixer.inject(x, self.moe(mixed, batch.steps), gates)

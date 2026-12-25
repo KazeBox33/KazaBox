@@ -2,13 +2,14 @@
 
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from kazebox.models.qwen4.config import Shape
 from kazebox.snapshot import BF16_REVISION, QWEN4, W4_REVISION, is_official
 
 from .blocks import PLE, Layer, Mixer
-from .cache import Batch
+from .cache import Batch, PackedBatch
 from .decoder import Decoder
 from .official import OfficialReader
 from .tier import ExpertTier
@@ -90,12 +91,21 @@ class Qwen4Cuda(Decoder):
 
     def _run(self, ids, meta, rows, *, sparse, cache_only=False, fresh=False):
         batch = Batch(meta, ids.shape[1], sparse, fresh)
+        return self._layers(ids, batch, rows, cache_only)
+
+    def _packed(self, history, meta, lengths, cache_only):
+        batch = PackedBatch(meta, lengths, self.pool.indexed)
+        ids = torch.tensor([t for h in history for t in h[2:]], device="cuda")
+        # Phrase hashes use two previous tokens from this request, never its neighbour.
+        rows = [self.ple.table.lookup(np.asarray([h], dtype=np.int64)) for h in history]
+        return self._layers(ids, batch, torch.cat(rows).cuda(), cache_only)
+
+    def _layers(self, ids, batch, rows, cache_only):
         x = self.embed.embed(ids.flatten()).repeat(1, 4)
         for i, layer in enumerate(self.layers):
             if i == 1:
-                x = self.ple(x, rows, self.pool, batch)
+                x = batch.apply(self.ple, self.pool, x, rows)
             x = layer(x, self.pool, batch)
         if not cache_only:
-            last = x.view(len(ids), batch.steps, -1)[:, -1].contiguous()
-            mixed, _ = self.final(last)
+            mixed, _ = self.final(batch.last(x))
             return self.head(mixed)

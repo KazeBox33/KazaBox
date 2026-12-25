@@ -96,11 +96,12 @@ def unseen(tokenizer, run, batch, output):
             raise ValueError("Expected a complete held-out burst")
         generated.extend(ids)
         measurements.append(metrics)
-    answers = []
+    answers, visible = [], []
     eos = 0
     for task, ids in zip(TASKS[2:], generated, strict=True):
         end = next((i for i, tok in enumerate(ids) if tok in (248044, 248046)), output)
         eos += end < output
+        visible.append(ids[:end])
         answers.append(task.assess(tokenizer.decode(ids[:end])))
     elapsed = sum(batch * output / m["total_tps"] for m in measurements)
     return {
@@ -110,6 +111,7 @@ def unseen(tokenizer, run, batch, output):
         "questions": len(answers),
         "input_hash": token_digest(rows[2:]),
         "output_hash": token_digest(generated),
+        "before_eos_hash": token_digest(visible),
         "input_tokens": sum(map(len, rows[2:])),
         "match": sum(t["match"] for t in answers),
         "eos": eos,

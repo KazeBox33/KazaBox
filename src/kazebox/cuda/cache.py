@@ -64,6 +64,35 @@ class Batch:
         pages = self.table[self.req, self.pos // PAGE_SIZE]
         self.addresses = pages * PAGE_SIZE + self.pos % PAGE_SIZE
 
+    def apply(self, op, pool, *inputs):
+        return op(*inputs, pool, self)
+
+    def last(self, x):
+        return x.view(len(self.slots), self.steps, -1)[:, -1].contiguous()
+
+
+class PackedBatch:
+    """Only recurrent and attention ops need sequence boundaries. Never pad a prompt."""
+
+    def __init__(self, meta, lengths, indexed):
+        self.lengths = lengths
+        self.steps = sum(lengths)
+        starts = meta[:, 1].tolist()
+        device_meta = meta.cuda(non_blocking=True)
+        self.parts = [
+            Batch(device_meta[i : i + 1], n, indexed and start + n >= 2052, start == 0)
+            for i, (n, start) in enumerate(zip(lengths, starts, strict=True))
+        ]
+
+    def apply(self, op, pool, *inputs):
+        chunks = [t.split(self.lengths) for t in inputs]
+        return torch.cat(
+            [op(*args, pool, part) for part, *args in zip(self.parts, *chunks, strict=True)]
+        )
+
+    def last(self, x):
+        return torch.stack([chunk[-1] for chunk in x.split(self.lengths)])
+
 
 class Page:
     """A page is returned only after the last live session or prefix releases it."""

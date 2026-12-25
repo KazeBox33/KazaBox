@@ -79,10 +79,20 @@ LLM.generate / KazeServe
   -> 只取每条请求最后一个位置的 logits -> 采样 -> TokenEvent
 ```
 
-1. [调度](../src/kazebox/scheduler.py) 和 [CUDA 执行器](../src/kazebox/cuda/runtime.py)：默认最多同时运行 4 条请求，每步最多 1024 个 token。支持排队、抢占重算、取消和补位。Qwen4 不给较短的输入补假 token，因为它们会改变 DeltaNet 的状态。
+1. [调度](../src/kazebox/scheduler.py) 和 [CUDA 执行器](../src/kazebox/cuda/runtime.py)：默认最多同时运行 4 条请求，每步最多 1024 个 token。支持排队、抢占重算、取消和补位。常驻 W4 按长度分组；官方 BF16 允许不同长度的请求共用一次专家前向。两者都不给较短的输入补假 token，因为这会改变 DeltaNet 的状态。
 2. [页池](../src/kazebox/cuda/cache.py)：页长 128。逻辑位置 145 落在第 1 页、偏移 17；若页表是 `[7, 3]`，写入地址就是 `3 * 128 + 17`。前缀分支共享完整页，开始追加时只复制末尾的部分页。每条分支独立恢复卷积窗口和递归矩阵。重复完整提示词可从上次的 logits 重新采样，不复用旧回答。
 3. [公共执行流程](../src/kazebox/cuda/decoder.py)：常驻 W4 的单步解码按批大小、是否稀疏选择 CUDA Graph。输入地址固定，每轮只更新 token、页表等数据。新形状首次捕获有开销，`--no-cuda-graph` 可切换为逐算子调用。
 4. 先读 [Qwen3](../src/kazebox/cuda/qwen3.py) 的标准 Transformer，再读 [Qwen4](../src/kazebox/cuda/model.py) 和 [混合层](../src/kazebox/cuda/blocks.py)。Qwen4 的 40 层中有 30 层 Gated DeltaNet、10 层 QSA；每层从 256 个专家中选 8 个，并保留一个共享专家。
+
+### 变长请求怎样共用专家
+
+假设当前调度步中 A 解码 1 个 token、B 预填充 48 个、C 预填充前 80 个（尚有 20 个）。[PackedBatch](../src/kazebox/cuda/cache.py) 将 129 个真实 token 排在一起，保留切分长度 `[1, 48, 80]`：
+
+1. 词组表、注意力、卷积和递归状态仍按 3 条序列处理。位置、页表和历史词都取自自己的槽位。
+2. 不依赖前后文的投影、路由和专家按 129 行一起算。如果三条都用第 7 号专家，这一层至多上传它一次。
+3. 各取末行，只有 A、B 采样。C 只推进缓存，下次继续剩余 20 个。精确前缀命中的请求另走已缓存的 logits，不产生新 token 输入。
+
+合批会改变部分 BF16 矩阵乘的形状，因此不同切块的贪心输出不保证完全相同。基准同时输出全部 token 哈希和 `--unseen` 的首次 EOS 前哈希。
 
 ## 从 Metal 到 CUDA
 

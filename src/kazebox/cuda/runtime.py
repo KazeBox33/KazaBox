@@ -60,29 +60,36 @@ class Runner:
         self.shared_batches = 0
 
     def run(self, plan):
-        if plan.decode:
-            yield from self.step(plan.decode, 1, False)
+        items = [(r, 1) for r in plan.decode] + plan.prefill
 
-        # Do not pad a recurrent chunk: a fake token would mutate the DeltaNet state.
         def shape(item):
             request, count = item
-            return count, request.offset + count < len(request.tokens)
+            # Streamed BF16 pays for moving each expert once per group. Include
+            # the unfinished prefill tail, but keep exact prefix hits separate.
+            if getattr(self.model, "streamed", False):
+                return bool(count)
+            return count, request.is_prefill_done, request.offset + count < len(request.tokens)
 
-        for (count, cache_only), group in groupby(plan.prefill, shape):
-            requests = [request for request, _ in group]
-            self.shared_batches += len(requests) > 1
-            yield from self.step(requests, count, cache_only)
+        for _, group in groupby(items, shape):
+            requests, counts = zip(*group, strict=True)
+            self.shared_batches += len(requests) > 1 and not requests[0].is_prefill_done
+            yield from self.step(requests, counts)
 
-    def step(self, requests, count, cache_only):
+    def step(self, requests, counts):
         states = [r.kv_cache for r in requests]
-        rows = [r.tokens[r.offset : r.offset + count] for r in requests]
-        if count:
-            logits = self.model.forward_batch(rows, states, cache_only=cache_only)
+        rows = [r.tokens[r.offset : r.offset + n] for r, n in zip(requests, counts, strict=True)]
+        # Only the tail of a scheduler step can be part-way through a prompt.
+        last = requests[-1]
+        ready = len(requests) - int(last.offset + counts[-1] < len(last.tokens))
+        if counts[0]:
+            logits = self.model.forward_batch(rows, states, cache_only=not ready)
         else:
             # Sampling parameters can change, even when the entire prompt matches.
             logits = torch.stack([s.pending.logits for s in states])
-        tokens = [None] * len(requests) if cache_only else sample(logits, requests)
-        for i, (request, token) in enumerate(zip(requests, tokens, strict=True)):
+        tokens = sample(logits[:ready], requests[:ready]) if ready else []
+        if ready < len(requests):
+            tokens.append(None)
+        for i, (request, count, token) in enumerate(zip(requests, counts, tokens, strict=True)):
             if count and token is not None and request.offset == request.prompt_length:
                 request.kv_cache.prompt_logits = logits[i]
             yield request, count, token
