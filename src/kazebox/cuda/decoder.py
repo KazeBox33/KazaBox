@@ -17,7 +17,7 @@ class Decoder:
         if type(shape.limit) is not int or not 1 <= shape.limit <= 16384:
             raise ValueError("CUDA context must be in 1..16384, subject to available VRAM")
         if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8:
-            raise ValueError("CUDA W4 needs a BF16-capable NVIDIA GPU (SM80 or newer)")
+            raise ValueError("CUDA needs a BF16-capable NVIDIA GPU (SM80 or newer)")
         self.shape = shape
         self.boundary = getattr(shape, "boundary", shape.eos)
         self.graphs = graphs
@@ -28,9 +28,7 @@ class Decoder:
         # mem_get_info only sees memory already returned to the CUDA driver.
         torch.cuda.empty_cache()
         free, _ = torch.cuda.mem_get_info()
-        self.weight_bytes = sum(
-            a.nbytes for k, a in reader.arrays.items() if ".ngram_embedding." not in k
-        )
+        self.weight_bytes = reader.resident_bytes
         if free < self.weight_bytes + (1 << 30):
             raise ValueError(
                 f"Not enough free VRAM for {self.weight_bytes / 2**30:.2f} GiB of resident weights"
@@ -124,5 +122,6 @@ class Decoder:
 
     def close(self):
         self.captures.clear()
+        self.tier = None
         self.pool = self.ple = self.embed = self.final = self.head = None
         self.layers.clear()

@@ -58,21 +58,81 @@ W4_SHA256 = {
 }
 
 
+QWEN4_BF16 = "Qwen4-35B-A3B-BF16"
+BF16_REPO = "Qwen/Qwen4-35B-A3B"
+BF16_REVISION = "c93e56b88723044caa5fb44d752795e41f7a0cc8"
+BF16_SHA256 = {
+    "config.json": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+    "generation_config.json": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+    "model-00001-of-00033.safetensors": "8c92922add67a7155277f19a690a2c55714d8076cacfee9d773be4a81c1d8980",
+    "model-00002-of-00033.safetensors": "d2a8ff40a2b7c3b35748dea244a2ccd6e39a8cb7a9fffa27d5bf7e1afd40fefb",
+    "model-00003-of-00033.safetensors": "cfd22a6460b68b546f030d45ec2b3aadb8533ec7bf892ec7465f5fb17eaebe71",
+    "model-00004-of-00033.safetensors": "04315039a4bf4e8db8015ea58252997982064e70ff1c05de0f8b012d99e3b1be",
+    "model-00005-of-00033.safetensors": "41d12065433d708ff932f6afab0023fdf7a11cb739ed48cafd683614f583a044",
+    "model-00006-of-00033.safetensors": "d1ed925b6c04a25805199b398ddc6b36c13a65fe533a1d5760b98c3e6918fdce",
+    "model-00007-of-00033.safetensors": "0bd48269eebf069e28e7ae44f1b63313e10a69c2bcfa1319d2240d3a2d892751",
+    "model-00008-of-00033.safetensors": "c1db7c60efe11de5d13915f2fb76cbaff5377fc10ec1888aaf800c36cb893779",
+    "model-00009-of-00033.safetensors": "e46d2f21ee3bacce976e531a09bc08b37609e9ed4c4929cf9b973592b9efe640",
+    "model-00010-of-00033.safetensors": "5351b09ce9de1f430a3c50b90a1b6b6c17eef3b3299d8468ffc378b0908a5017",
+    "model-00011-of-00033.safetensors": "fffcdb3f48d07ba205a2c268e33de09fdbe8e6f84134a84f61c2f24bba984e81",
+    "model-00012-of-00033.safetensors": "40d540e2978e05d088f83514012da5d0af293fc93bfb6805922915eddc41bbfd",
+    "model-00013-of-00033.safetensors": "9f0e53b093e383e5094d78776288912ddd6f22cb455ae11911167e207d6f6561",
+    "model-00014-of-00033.safetensors": "b90ae5dfa42b65d406537bf7325bf66e2458e535271c8988b259ee7705d56cb0",
+    "model-00015-of-00033.safetensors": "c7981bd332476b6f129b9b06a082b5200792eaa23c78a8f66c45c78b601c93e0",
+    "model-00016-of-00033.safetensors": "d16bc0f0645b20b3e69b62c9b0ad70464cf4507158da52af3d4a41dbcea16eb6",
+    "model-00017-of-00033.safetensors": "29ff0d4b9865f8f3eb8f9b880838d694784f2d30e073ce9778db59d221be74bb",
+    "model-00018-of-00033.safetensors": "a09b09057cdb1621da2715158b94b9f90ba69aec5ca7e2e854fdd0ef7e3bab2a",
+    "model-00019-of-00033.safetensors": "3aef173e0c7d7d9d57cad34ca7fd8ddf25cd388d954b66584351a1cbe1477ee8",
+    "model-00020-of-00033.safetensors": "5fe2bf09c2b79565ba1e7ca0b9073696b2c7f640c4fbae14ea764b7e1cfaee29",
+    "model-00021-of-00033.safetensors": "3ce355340220964cec43e80402abdead97509ced363795275813aa17111f0607",
+    "model-00022-of-00033.safetensors": "f3c4b078e4cbe7922797294fbabe4a2c9d53c86dce2f1248a7efbbe6e1120e84",
+    "model-00023-of-00033.safetensors": "87a0ffac7540780cd412f98ffffd4036b1f944699bd59c8fea445e3f24eac4a4",
+    "model-00024-of-00033.safetensors": "47f2123ba0debbacf836e9eba9c14b41455f1ffb9a290e55938900f8436a4285",
+    "model-00025-of-00033.safetensors": "6431fbd1cc52602fb46e742c2a216522212ed3ba4cebc157a107b0251bcb86be",
+    "model-00026-of-00033.safetensors": "8c23f517390f25e7c0055f106d3e62617f36a8e8155c4b11564d1ff1713baba8",
+    "model-00027-of-00033.safetensors": "eaa49b3fea36f5f95493041e681e93bb87b593a5e96d64a852cc7200bb0c2f3a",
+    "model-00028-of-00033.safetensors": "bc0b4441e9367b0bac72c40d5dc34ae289237c9bb9890f1c7d5e74f87f655990",
+    "model-00029-of-00033.safetensors": "52b574aedde474bc0628d10f5ba200cc7940ae6827ca9925ec438ef0fc058e4c",
+    "model-00030-of-00033.safetensors": "e740b7b0c20952d7b1469da82fe041473f8e5527b93f71781b4c894050ffc865",
+    "model-00031-of-00033.safetensors": "666d902ca53b8fe0be9053cb79a30337ded64a500432c16094e75c77c9e0f0b3",
+    "model-00032-of-00033.safetensors": "38bdaf8a27f15e6d82ae29932db913535edf8cff958e08f18d55a12726930a24",
+    "model-00033-of-00033.safetensors": "2d1211f241b8887c6b9cd19a67b52e0ddb8d5d23dc33d9fbb9e6dd9e09c1de6e",
+    "model.safetensors.index.json": "0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947",
+    "tokenizer-compat/tokenizer.json": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+}
+
+
+def _config(directory: Path):
+    path = directory / "config.json"
+    return json.loads(path.read_text()) if path.is_file() and path.stat().st_size else {}
+
+
 def is_qwen4(directory: Path) -> bool:
-    config = directory / "config.json"
-    if not config.is_file() or not config.stat().st_size:
-        return False
-    return json.loads(config.read_text()).get("model_type") == "qwen4_moe"
+    return _config(directory).get("model_type") == "qwen4_moe"
 
 
 def is_w4(directory: Path) -> bool:
-    if not is_qwen4(directory):
-        return False
-    config = json.loads((directory / "config.json").read_text())
-    return config.get("quantization") == {"group_size": 64, "bits": 4, "mode": "affine"}
+    config = _config(directory)
+    return config.get("model_type") == "qwen4_moe" and config.get("quantization") == {
+        "group_size": 64,
+        "bits": 4,
+        "mode": "affine",
+    }
+
+
+def is_official(directory: Path) -> bool:
+    config = _config(directory)
+    return (
+        config.get("model_type") == "qwen4_moe"
+        and config.get("quantization") is None
+        and config.get("quantization_config") is None
+        and config.get("text_config", {}).get("split_ngram_parts") == 128
+    )
 
 
 def checkpoint(directory: Path):
+    if is_official(directory):
+        return BF16_REPO, BF16_REVISION, BF16_SHA256
     if is_w4(directory):
         return W4_REPO, W4_REVISION, W4_SHA256
     if is_qwen4(directory):
@@ -81,43 +141,40 @@ def checkpoint(directory: Path):
 
 
 def resolve(path: str | Path | None = None) -> Path:
-    w4 = str(path) in (QWEN4_W4, W4_REPO)
-    is_four = w4 or str(path) in (QWEN4, Q4_REPO)
-    if is_four:
-        path = os.environ.get("KAZEBOX_QWEN4_W4_MODEL" if w4 else "KAZEBOX_QWEN4_MODEL")
-        local = Path("weights") / (QWEN4_W4 if w4 else QWEN4)
+    aliases = (
+        (QWEN4_BF16, BF16_REPO, BF16_REVISION, "KAZEBOX_QWEN4_BF16_MODEL", BF16_SHA256),
+        (QWEN4_W4, W4_REPO, W4_REVISION, "KAZEBOX_QWEN4_W4_MODEL", W4_SHA256),
+        (QWEN4, Q4_REPO, Q4_REVISION, "KAZEBOX_QWEN4_MODEL", Q4_SHA256),
+    )
+    selected = next((entry for entry in aliases if str(path) in entry[:2]), None)
+    if selected:
+        name, repo, revision, env, hashes = selected
+        path = os.environ.get(env)
+        local = Path("weights") / name
         if not path and local.is_dir():
             path = local
-    elif str(path) in ("Qwen3-4B", REPO):
-        path = None
-    if path is None and not is_four:
-        path = os.environ.get("KAZEBOX_MODEL")
-    repo, revision = (Q4_REPO, Q4_REVISION) if is_four else (REPO, REVISION)
-    if w4:
-        repo, revision = W4_REPO, W4_REVISION
+    else:
+        repo, revision, env, hashes = REPO, REVISION, "KAZEBOX_MODEL", SHA256
+        if path is None or str(path) in ("Qwen3-4B", REPO):
+            path = os.environ.get(env)
     if path is None:
         root = Path(os.environ.get("XDG_CACHE_HOME", "~/.cache"))
         home = Path(os.environ.get("HF_HOME", root / "huggingface"))
         hub = Path(os.environ.get("HF_HUB_CACHE", home / "hub"))
         path = hub / ("models--" + repo.replace("/", "--")) / "snapshots" / revision
     directory = Path(path).expanduser().resolve()
-    if w4 or is_w4(directory):
-        repo, revision = W4_REPO, W4_REVISION
-        hashes, env = W4_SHA256, "KAZEBOX_QWEN4_W4_MODEL"
-    elif is_four or is_qwen4(directory):
-        repo, revision = Q4_REPO, Q4_REVISION
-        hashes, env = Q4_SHA256, "KAZEBOX_QWEN4_MODEL"
-    else:
-        hashes, env = SHA256, "KAZEBOX_MODEL"
+    if selected is None and is_qwen4(directory):
+        repo, revision, hashes = checkpoint(directory)
+        env = next(entry[3] for entry in aliases if entry[1] == repo)
     missing = [name for name in hashes if not (directory / name).is_file()]
     if missing:
         raise FileNotFoundError(
             f"Missing {', '.join(missing)} in {directory}. "
             f"Set {env} or run: hf download {repo} --revision {revision}"
         )
-    if is_four and not is_qwen4(directory):
+    if selected and not is_qwen4(directory):
         raise ValueError(f"Expected a Qwen4 checkpoint in {directory}")
-    if is_four and w4 != is_w4(directory):
+    if selected and checkpoint(directory)[0] != repo:
         raise ValueError("Qwen4 alias does not match the model quantization")
     return directory
 
@@ -143,4 +200,5 @@ def verify(directory: Path) -> None:
 
 
 def tokenizer(directory: Path) -> Tokenizer:
-    return Tokenizer.from_file(str(directory / "tokenizer.json"))
+    name = "tokenizer-compat/tokenizer.json" if is_official(directory) else "tokenizer.json"
+    return Tokenizer.from_file(str(directory / name))

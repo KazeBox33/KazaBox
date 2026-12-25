@@ -1,7 +1,10 @@
 """Input generators and machine counters shared by the two benchmark drivers."""
 
+import hashlib
+import json
 import subprocess
 from pathlib import Path
+from statistics import median
 
 
 def fixed_input(tokenizer, length: int) -> list[int]:
@@ -23,13 +26,15 @@ def fixed_input(tokenizer, length: int) -> list[int]:
     return ids[: length - len(suffix)] + suffix
 
 
-def cuda_prompts(tokenizer, batch, length, mixed_code=False):
+def cuda_prompts(tokenizer, batch, length, mixed_code=False, *, shared_prefix=False):
     """Use exactly the same input rows in the native and PyTorch benchmark drivers."""
+    if shared_prefix and mixed_code:
+        raise ValueError("Use fixed inputs to measure shared prefixes")
     if not mixed_code:
         base = fixed_input(tokenizer, length)
         rows = [base.copy() for _ in range(batch)]
         for i, row in enumerate(rows):
-            row[0] += i
+            row[-1 if shared_prefix else 0] += i
         return rows
 
     # Each row is a different source file, cut to 1/8, 1/4, 1/2 or all of length.
@@ -63,6 +68,22 @@ def cuda_prompts(tokenizer, batch, length, mixed_code=False):
             raise ValueError(f"Not enough tokens in {name}")
         rows.append(ids[:want])
     return rows
+
+
+def token_digest(rows):
+    return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()[:16]
+
+
+def timing(start, end, timestamps, output):
+    """Median request latency, decode excluding its first token, and whole-burst goodput."""
+    if output < 2 or not timestamps or any(len(t) != output for t in timestamps):
+        raise ValueError("Expected the requested number of tokens from every request")
+    return {
+        "ttft_ms": median(t[0] - start for t in timestamps) * 1000,
+        "last_ttft_ms": max(t[0] - start for t in timestamps) * 1000,
+        "decode_per_request": median((output - 1) / (t[-1] - t[0]) for t in timestamps),
+        "total_tps": len(timestamps) * output / (end - start),
+    }
 
 
 def swap_pages():

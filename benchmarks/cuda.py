@@ -7,7 +7,7 @@ from time import perf_counter
 
 import torch
 
-from benchmarks.common import cuda_prompts
+from benchmarks.common import cuda_prompts, timing, token_digest
 from benchmarks.local_tasks import TASKS
 from kazebox import LLM, SamplingParams
 from kazebox.cli import encode
@@ -41,7 +41,10 @@ def check_tasks(llm):
 def trial(engine, rows, output):
     params = SamplingParams(output, ignore_eos=True)
     generated, timestamps = {}, {}
+    tier = getattr(engine.model, "tier", None)
+    before = tier.metrics() if tier else None
     hits = engine.blocks.hits
+    shared = engine.scheduler.shared_prefix_steps
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
     start = perf_counter()
@@ -56,17 +59,23 @@ def trial(engine, rows, output):
     torch.cuda.synchronize()
     end = perf_counter()
     times = list(timestamps.values())
-    assert all(len(t) == output for t in times)
-    decode = [(output - 1) / (t[-1] - t[0]) for t in times]
-    return {
-        "ttft_ms": median([t[0] - start for t in times]) * 1000,
-        "last_ttft_ms": max(t[0] - start for t in times) * 1000,
-        "decode_per_request": median(decode),
-        "total_tps": len(rows) * output / (end - start),
+    stats = {
+        "shared_prefix_steps": engine.scheduler.shared_prefix_steps - shared,
+        **timing(start, end, times, output),
         "prefix_hits": engine.blocks.hits - hits,
         "peak_gib": torch.cuda.max_memory_allocated() / 2**30,
         "reserved_gib": torch.cuda.max_memory_reserved() / 2**30,
-    }, list(generated.values())
+    }
+    if tier:
+        after = tier.metrics()
+        demand = after["demand_bytes"] - before["demand_bytes"]
+        requested = after["requested_bytes"] - before["requested_bytes"]
+        stats.update(
+            expert_hit_pct=100 * (requested - demand) / max(1, requested),
+            expert_upload_mib=demand / 2**20,
+            expert_wait_s=after["wait_seconds"] - before["wait_seconds"],
+        )
+    return stats, list(generated.values())
 
 
 def benchmark(args):
@@ -80,9 +89,13 @@ def benchmark(args):
         enable_prefix_caching=args.prefix or args.shared_prefix,
         cuda_graphs=not args.eager,
         warm_ple=not args.cold_ple,
+        expert_cache_mib=args.expert_cache_mib,
     ) as llm:
         engine = llm.engine
         model = engine.model
+        if args.no_coalesce:
+            engine.blocks.coalesce_prefix = False
+        tier = getattr(model, "tier", None)
         torch.cuda.synchronize()
         print(
             json.dumps(
@@ -100,6 +113,8 @@ def benchmark(args):
                     "prefix": args.prefix or args.shared_prefix,
                     "shared_prefix": args.shared_prefix,
                     "graphs": model.graphs,
+                    "expert_cache_mib": tier.capacity / 2**20 if tier else None,
+                    "coalesce": engine.blocks.coalesce_prefix,
                 }
             ),
             flush=True,
@@ -109,11 +124,9 @@ def benchmark(args):
             return
         for length in args.length:
             for n in args.batch:
-                rows = cuda_prompts(llm.tokenizer, n, length, args.mixed_code)
-                if args.shared_prefix:
-                    for i, row in enumerate(rows):
-                        row[0] = rows[0][0]
-                        row[-1] += i
+                rows = cuda_prompts(
+                    llm.tokenizer, n, length, args.mixed_code, shared_prefix=args.shared_prefix
+                )
                 engine.blocks.clear()
                 cold, expected = trial(engine, rows, args.output)
                 runs = []
@@ -130,6 +143,8 @@ def benchmark(args):
                         {
                             "input": [len(row) for row in rows] if args.mixed_code else length,
                             "batch": n,
+                            "input_hash": token_digest(rows),
+                            "output_hash": token_digest(expected),
                             "output": args.output,
                             "first_run_ttft_ms": round(cold["ttft_ms"], 3),
                             "repeats": len(runs),
@@ -150,6 +165,8 @@ if __name__ == "__main__":
     p.add_argument("--chunk", type=int, default=1024)
     p.add_argument("--repeat", type=int, default=3)
     p.add_argument("--eager", action="store_true")
+    p.add_argument("--expert-cache-mib", type=int)
+    p.add_argument("--no-coalesce", action="store_true", help="Control for --shared-prefix")
     prefixes = p.add_mutually_exclusive_group()
     prefixes.add_argument("--prefix", action="store_true")
     prefixes.add_argument(

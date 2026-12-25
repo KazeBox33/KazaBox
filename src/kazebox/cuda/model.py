@@ -1,15 +1,17 @@
-"""Single-GPU Qwen4. Resident W4 experts, host n-grams and paged attention."""
+"""Single-GPU Qwen4. Resident W4 or streamed BF16 experts, host n-grams and paged attention."""
 
 from pathlib import Path
 
 import torch
 
 from kazebox.models.qwen4.config import Shape
-from kazebox.snapshot import QWEN4, W4_REVISION
+from kazebox.snapshot import BF16_REVISION, QWEN4, W4_REVISION, is_official
 
 from .blocks import PLE, Layer, Mixer
 from .cache import Batch
 from .decoder import Decoder
+from .official import OfficialReader
+from .tier import ExpertTier
 from .weights import Reader
 
 
@@ -18,13 +20,25 @@ class Qwen4Cuda(Decoder):
     revision = W4_REVISION
     eos_token_ids = frozenset((Shape.eos, Shape.boundary))
 
-    def __init__(self, path, *, max_context=None, graphs=True, warm_ple=True):
+    def __init__(
+        self, path, *, max_context=None, graphs=True, warm_ple=True, expert_cache_mib=None
+    ):
         shape = Shape(limit=Shape.limit if max_context is None else max_context)
         if type(shape.limit) is not int:
             raise ValueError("Invalid CUDA context")
-        reader = Reader.open(Path(path), shape)
-        super().__init__(shape, reader, graphs)
-        model = reader.child("model")
+        path = Path(path)
+        self.streamed = is_official(path)
+        self.expert_cache_mib = expert_cache_mib
+        if self.streamed:
+            self.revision = BF16_REVISION
+            reader = OfficialReader.open(path, shape)
+        else:
+            if expert_cache_mib is not None:
+                raise ValueError("CUDA W4 keeps all experts resident")
+            reader = Reader.open(path, shape)
+        # A conditional host upload cannot be recorded in a static decode graph.
+        super().__init__(shape, reader, graphs and not self.streamed)
+        model = reader.child("model.language_model" if self.streamed else "model")
         self.embed = model.matrix("embed_tokens", self.shape.vocab, 2048)
         self.ple = PLE(model.child("layers.1.ple"), self.shape.boundary, warm_ple)
         inv = 1.0 / (1e7 ** (torch.arange(0, 64, 2, device="cuda", dtype=torch.float32) / 64))
@@ -36,6 +50,10 @@ class Qwen4Cuda(Decoder):
         torch.cuda.empty_cache()
 
     def cache_projections(self, available):
+        if self.streamed:
+            banks = [layer.moe.bank for layer in self.layers]
+            self.tier = ExpertTier(banks, available, self.expert_cache_mib)
+            return
         # Benefit per byte: long-K mixers, attention outputs, mixer up, shared MLP.
         mixers = [block for layer in self.layers for block in (layer.in_mix, layer.out_mix)]
         groups = (

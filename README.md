@@ -3,7 +3,7 @@
 在消费级硬件上研究本地大模型推理，从单请求、连续批处理到本地 HTTP 服务。
 仓库名为 **KazaBox**，Python 包与命令均为 `kazebox`。
 
-**P7 · 单卡 CUDA：** 在 RTX 4090 D 上运行 Qwen4-35B-A3B W4/G64 和 TinyLLM 的 Qwen3-4B W4/G128。PyTorch 通过 C++ 注册手写 CUDA 算子，复用已有调度器、前缀复用和本地服务。默认使用 Qwen4，显式指定 `--model Qwen3-4B` 切换模型。[Linux 安装、算子导读和实测](docs/cuda.md)
+**P7 · 单卡 CUDA：** 在 RTX 4090 D 上运行 Qwen4-35B-A3B 官方 BF16、社区 W4/G64 和 TinyLLM 的 Qwen3-4B W4/G128。PyTorch 通过 C++ 注册手写 CUDA 算子，复用已有调度器、前缀复用和本地服务。默认使用社区 W4，`--model Qwen/Qwen4-35B-A3B` 使用官方原版并按需换入专家，显式指定 `--model Qwen3-4B` 切换模型。[Linux 安装、算子导读和实测](docs/cuda.md)
 
 **P1 已实现：** 在 Apple Silicon 上，用一份 Qwen3-4B W4/G128 权重，对比自研 Metal、同一模型的 MLX 算子和官方 MLX-LM 生成循环。支持单请求流式输出、贪心解码、分块预填充、按页寻址的 KV 缓存和 EOS 停止。
 

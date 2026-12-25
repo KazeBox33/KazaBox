@@ -82,6 +82,7 @@ def run_cuda(directory, args, ids):
                 f"peak_allocated={torch.cuda.max_memory_allocated() / 2**30:.2f} GiB",
                 file=sys.stderr,
             )
+            report_tier(llm.engine.model)
 
 
 def run_batch(directory, args):
@@ -170,7 +171,7 @@ def main():
         sub.add_argument(
             "--backend",
             choices=["metal", "metal-base", "mlx-hybrid", "mlx-native", "mlx-replay", "cuda"],
-            help="Qwen4: cuda (W4), mlx-hybrid, mlx-replay or mlx-native (requires --no-prefix-cache)",
+            help="Qwen4: cuda (W4 or BF16), mlx-hybrid, mlx-replay or mlx-native (requires --no-prefix-cache)",
         )
         sub.add_argument("--max-num-seqs", type=int)
         sub.add_argument("--max-num-batched-tokens", type=int)
@@ -199,7 +200,7 @@ def main():
         sub.add_argument(
             "--expert-cache-mib",
             type=int,
-            help="Mac Qwen4 hot expert budget, 0 disables retention. W4: 4096 MiB, 2048 above 32K, 1024 above 64K.",
+            help="CUDA BF16 or Mac Qwen4 hot expert budget, 0 disables retention. Mac W4: 4096 MiB, 2048 above 32K, 1024 above 64K.",
         )
         sub.add_argument(
             "--expert-prefetch",
@@ -218,7 +219,7 @@ def main():
         sub.add_argument(
             "--model",
             type=Path,
-            help="Qwen3-4B, Qwen4-35B-A3B, Qwen4-35B-A3B-4bit or local directory",
+            help="Qwen3-4B, Qwen4-35B-A3B, Qwen4-35B-A3B-4bit, Qwen/Qwen4-35B-A3B (BF16) or local directory",
         )
     args = parser.parse_args()
     try:
@@ -243,8 +244,10 @@ def main():
         args.backend = args.backend or (default_q4 if hybrid else "metal")
         if getattr(args, "lookup_window", 0) and args.backend != "mlx-native":
             raise ValueError("Suffix verification requires Qwen4 with mlx-native")
-        if cuda and hybrid and not snapshot.is_w4(directory):
-            raise ValueError("CUDA requires Qwen4-35B-A3B-4bit")
+        if snapshot.is_official(directory) and not cuda:
+            raise ValueError("Official Qwen4 BF16 requires --backend cuda")
+        if cuda and hybrid and not (snapshot.is_w4(directory) or snapshot.is_official(directory)):
+            raise ValueError("CUDA requires Qwen4-35B-A3B-4bit or official BF16")
         if not cuda and (args.no_cuda_graph or args.cold_ple):
             raise ValueError("--no-cuda-graph and --cold-ple require --backend cuda")
         if not cuda and hybrid != (args.backend in ("mlx-hybrid", "mlx-native", "mlx-replay")):

@@ -34,28 +34,35 @@ class LLM:
         self.tokenizer = snapshot.tokenizer(directory)
         if backend == "cuda":
             hybrid = snapshot.is_qwen4(directory)
-            if hybrid and not snapshot.is_w4(directory):
-                raise ValueError("CUDA requires Qwen4-35B-A3B-4bit")
+            official = snapshot.is_official(directory)
+            if hybrid and not (official or snapshot.is_w4(directory)):
+                raise ValueError("CUDA requires Qwen4-35B-A3B-4bit or official BF16")
             if (
                 projections not in (None, "off")
-                or expert_cache_mib is not None
+                or (not official and expert_cache_mib is not None)
                 or expert_prefetch
                 or expert_overlap
             ):
                 raise ValueError(
-                    "CUDA keeps all experts resident; MLX streaming flags are not applicable"
+                    "CUDA supports --expert-cache-mib only for official BF16; other streaming flags require MLX"
                 )
             if hybrid:
                 from kazebox.cuda.model import Qwen4Cuda
 
                 network = Qwen4Cuda(
-                    directory, max_context=max_context, graphs=cuda_graphs, warm_ple=warm_ple
+                    directory,
+                    max_context=max_context,
+                    graphs=cuda_graphs,
+                    warm_ple=warm_ple,
+                    expert_cache_mib=expert_cache_mib,
                 )
             else:
                 from kazebox.cuda.qwen3 import Qwen3Cuda
 
                 network = Qwen3Cuda(directory, max_context=max_context, graphs=cuda_graphs)
             self.model_id = network.model_id
+        elif snapshot.is_official(directory):
+            raise ValueError("Official Qwen4 BF16 requires --backend cuda")
         elif snapshot.is_qwen4(directory):
             from kazebox.models.qwen4 import Qwen4
 

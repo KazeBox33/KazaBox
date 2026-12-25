@@ -4,7 +4,7 @@ import torch
 import torch.nn.functional as F
 
 from .ops import ops
-from .weights import Matrix, PhraseTable
+from .tier import ExpertBank
 
 
 def stream_norm(x, w):
@@ -32,8 +32,8 @@ class Mixer:
 
 class PLE:
     def __init__(self, reader, boundary, warm):
-        self.table = PhraseTable(reader.child("ple_embedding"), boundary, warm)
-        self.kv = Matrix.join(
+        self.table = reader.phrases(boundary, warm)
+        self.kv = reader.join(
             reader.matrix("key_proj", 8192, 2048), reader.matrix("value_proj", 2048, 2048)
         )
         self.key = reader.tensor("norm_key.weight", 8192)
@@ -42,7 +42,8 @@ class PLE:
         self.conv = reader.tensor("conv1d.weight", 8192, 4, 1)
 
     def __call__(self, x, rows, pool, batch):
-        k, v = self.kv(ops().phrases(rows)).split((8192, 2048), -1)
+        embeddings = rows if rows.dtype == torch.bfloat16 else ops().phrases(rows)
+        k, v = self.kv(embeddings).split((8192, 2048), -1)
         scores = (stream_norm(k, self.key) * stream_norm(x, self.query)).sum(-1) / 2048**0.5
         gates = torch.sigmoid(scores.sign() * scores.abs().clamp_min(1e-6).sqrt())
         values = (gates.unsqueeze(-1) * v[:, None]).flatten(1)
@@ -54,7 +55,7 @@ class PLE:
 class DeltaNet:
     def __init__(self, reader, index):
         self.index = index
-        self.inputs = Matrix.join(
+        self.inputs = reader.join(
             reader.matrix("in_proj_qkv", 8192, 2048),
             reader.matrix("in_proj_z", 4096, 2048),
             reader.matrix("in_proj_a", 32, 2048),
@@ -102,7 +103,7 @@ def first_chunk(q, k, v, steps):
 class QSA:
     def __init__(self, reader, index, inv):
         self.index, self.inv = index, inv
-        self.inputs = Matrix.join(
+        self.inputs = reader.join(
             reader.matrix("q_proj", 8192, 2048),
             reader.matrix("k_proj", 512, 2048),
             reader.matrix("v_proj", 512, 2048),
@@ -158,26 +159,36 @@ class QSA:
 class MoE:
     def __init__(self, reader):
         self.router = reader.tensor("gate.weight", 256, 2048)
-        expert = reader.child("switch_mlp")
-        self.gate_up = Matrix.join(
-            expert.matrix("gate_proj", 512, 2048, experts=True),
-            expert.matrix("up_proj", 512, 2048, experts=True),
-        ).tile_experts()
-        self.down = expert.matrix("down_proj", 2048, 512, experts=True).tile_experts()
-        self.shared = Matrix.join(
+        self.bank = None
+        if reader.streamed:
+            self.bank = ExpertBank(
+                reader.take("experts.gate_up_proj", 256, 1024, 2048),
+                reader.take("experts.down_proj", 256, 2048, 512),
+            )
+        else:
+            expert = reader.child("switch_mlp")
+            self.gate_up = reader.join(
+                expert.matrix("gate_proj", 512, 2048, experts=True),
+                expert.matrix("up_proj", 512, 2048, experts=True),
+            ).tile_experts()
+            self.down = expert.matrix("down_proj", 2048, 512, experts=True).tile_experts()
+        self.shared = reader.join(
             reader.matrix("shared_expert.gate_proj", 512, 2048),
             reader.matrix("shared_expert.up_proj", 512, 2048),
             reader.matrix("shared_expert_gate", 1, 2048),
         )
         self.shared_down = reader.matrix("shared_expert.down_proj", 2048, 512)
 
-    def __call__(self, x):
+    def __call__(self, x, steps):
         logits = ops().router(x, self.router) if len(x) <= 16 else F.linear(x, self.router)
         scores, ids = ops().route_top8(logits)
-        # Expert IDs stay on the device. No CPU round trip for any of the 40 routers.
-        tiles = ops().routes(ids) if len(x) >= 32 else None
-        gate, up = self.gate_up.experts(x, ids, tiles).chunk(2, -1)
-        routed = self.down.experts(ops().swiglu(gate, up), ids, tiles).view(len(x), 8, 2048)
+        if self.bank is not None:
+            routed = self.bank(x, ids, steps)
+        else:
+            # Expert IDs stay on the device. No CPU round trip for any of the 40 routers.
+            tiles = ops().routes(ids) if len(x) >= 32 else None
+            gate, up = self.gate_up.experts(x, ids, tiles).chunk(2, -1)
+            routed = self.down.experts(ops().swiglu(gate, up), ids, tiles).view(len(x), 8, 2048)
         gate, up, scale = self.shared(x).split((512, 512, 1), -1)
         shared = self.shared_down(ops().swiglu(gate, up))
         return ops().combine(routed, scores, shared, scale)
@@ -198,4 +209,4 @@ class Layer:
         mixed, gates = self.in_mix(x)
         x = Mixer.inject(x, self.attn(mixed, pool, batch), gates)
         mixed, gates = self.out_mix(x)
-        return Mixer.inject(x, self.moe(mixed), gates)
+        return Mixer.inject(x, self.moe(mixed, batch.steps), gates)

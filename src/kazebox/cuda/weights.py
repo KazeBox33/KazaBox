@@ -94,9 +94,9 @@ def _shard(path, expected=None):
     mapping = np.memmap(path, mode="c", dtype=np.uint8)
     arrays = {}
     for key, spec in header.items():
-        if key.startswith("model.vision_tower."):
+        if key.startswith(("model.vision_tower.", "model.visual.", "mtp.")):
             continue
-        dtype = {"U32": "<i4", "BF16": "<i2"}.get(spec["dtype"])
+        dtype = {"U32": "<i4", "BF16": "<i2", "I64": "<i8"}.get(spec["dtype"])
         shape = tuple(spec["shape"])
         lo, hi = spec["data_offsets"]
         if (
@@ -112,6 +112,9 @@ def _shard(path, expected=None):
 
 
 class Reader:
+    streamed = False
+    join = staticmethod(Matrix.join)
+
     def __init__(self, arrays, prefix="", group=64):
         self.arrays, self.prefix, self.group = arrays, prefix, group
 
@@ -140,7 +143,18 @@ class Reader:
         return cls(arrays)
 
     def child(self, name):
-        return Reader(self.arrays, self.prefix + name + ".", self.group)
+        return type(self)(self.arrays, self.prefix + name + ".", self.group)
+
+    def phrases(self, boundary, warm):
+        return PhraseTable(self.child("ple_embedding"), boundary, warm)
+
+    @property
+    def resident_bytes(self):
+        return sum(
+            a.nbytes
+            for key, a in self.arrays.items()
+            if ".ngram_embedding." not in key and not (self.streamed and ".mlp.experts." in key)
+        )
 
     def take(self, name, *shape, packed=False):
         key = self.prefix + name

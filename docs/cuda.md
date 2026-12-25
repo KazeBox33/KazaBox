@@ -25,9 +25,26 @@ kazebox serve --backend cuda --port 8000
 | 模型 | 权重与查找路径 | 说明 |
 | --- | --- | --- |
 | Qwen4-35B-A3B | [mlx-community 4-bit 快照](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/tree/8f55c0174eea7d6ee46ccaefdc1b59b219800209)，`KAZEBOX_QWEN4_W4_MODEL` 或 `weights/Qwen4-35B-A3B-4bit` | 默认，7 个分片，W4/G64，文本模型 |
+| Qwen4-35B-A3B BF16 | [Qwen 官方快照](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8)，`KAZEBOX_QWEN4_BF16_MODEL` 或 `weights/Qwen4-35B-A3B-BF16` | `--model Qwen/Qwen4-35B-A3B`，33 个分片，文本推理，未二次量化 |
 | Qwen3-4B | [Qwen 官方 MLX 4-bit 快照](https://huggingface.co/Qwen/Qwen3-4B-MLX-4bit/tree/52a5ab34fa604bc8af6d3ce0cac0cab10b7eb495)，`KAZEBOX_MODEL` | 增加 `--model Qwen3-4B`，W4/G128，手写课程算子 |
 
 也可用 Hugging Face 的本地缓存或 `--model /path/to/snapshot`。用 `kazebox verify` 校验对应版本的 SHA-256；加载器不自动跑全文件哈希。CUDA 目前不使用 Mac 的混合 2-bit、磁盘前缀文件或 MTP，不支持视觉、多卡、PD 分离。
+
+## 官方原版如何分层
+
+```bash
+export KAZEBOX_QWEN4_BF16_MODEL=/path/to/Qwen4-35B-A3B
+kazebox verify --model Qwen/Qwen4-35B-A3B
+kazebox run --backend cuda --model Qwen/Qwen4-35B-A3B "法国的首都是什么？只回答城市名。" --stats
+KAZEBOX_TEST_BF16=1 python -m pytest -q tests/cuda/test_official.py
+```
+
+需要完整的本地权重文件（约 113.65 GB）及 `tokenizer-compat/tokenizer.json`。模型加载不执行仓库里的 Python 文件。注意短名称 `Qwen4-35B-A3B` 仍指 Mac 混合量化快照，不能用来选择官方原版。
+
+1. [OfficialReader](../src/kazebox/cuda/official.py) 映射分片，跳过视觉和 MTP。约 5.26 GiB 文本主干常驻显存。按原版布局组装投影，处理居中 RMSNorm，独立保留 DeltaNet 门控归一化。
+2. 短语表有 128 块，约 40.96 GB。每个 token 用当前词和前两个词算 16 个行号，按全局行号定位分片和行内地址。每个 token 只传 16 × 128 × 2 = 4096 字节，不含文件系统读放大。
+3. [ExpertBank](../src/kazebox/cuda/tier.py) 只处理路由实际选中的专家。比如两条请求都选中第 7 号专家，先把它们排到一起，权重只搬一次，矩阵乘后再按原位置放回。未命中时，gate/up 和 down 共 6 MiB，合并成一次传输。命中时直接用 GPU 缓存。
+4. 先给 KV、递归状态和工作区留空间，再均分专家槽位。可用 `--expert-cache-mib 8192` 限制显存缓存，设为 0 只用临时行。宽 prefill 命中数超过容量时，先算完命中行再淘汰，剩余专家仍全部计算。这个动态路径不捕获整步 CUDA Graph。冷读速度依赖存储，尤其是网络盘。
 
 ## 先看这条链
 
@@ -43,7 +60,7 @@ LLM.generate / KazeServe
 
 1. [调度](../src/kazebox/scheduler.py) 和 [CUDA 执行器](../src/kazebox/cuda/runtime.py)：默认最多同时运行 4 条请求，每步最多 1024 个 token。支持排队、抢占重算、取消和补位。Qwen4 不给较短的输入补假 token，因为它们会改变 DeltaNet 的状态。
 2. [页池](../src/kazebox/cuda/cache.py)：页长 128。逻辑位置 145 落在第 1 页、偏移 17；若页表是 `[7, 3]`，写入地址就是 `3 * 128 + 17`。前缀分支共享完整页，开始追加时只复制末尾的部分页。每条分支独立恢复卷积窗口和递归矩阵。重复完整提示词可从上次的 logits 重新采样，不复用旧回答。
-3. [公共执行流程](../src/kazebox/cuda/decoder.py)：单步解码按批大小、是否稀疏选择 CUDA Graph。输入地址固定，每轮只更新 token、页表等数据。新形状首次捕获有开销，`--no-cuda-graph` 可切换为逐算子调用。
+3. [公共执行流程](../src/kazebox/cuda/decoder.py)：常驻 W4 的单步解码按批大小、是否稀疏选择 CUDA Graph。输入地址固定，每轮只更新 token、页表等数据。新形状首次捕获有开销，`--no-cuda-graph` 可切换为逐算子调用。
 4. 先读 [Qwen3](../src/kazebox/cuda/qwen3.py) 的标准 Transformer，再读 [Qwen4](../src/kazebox/cuda/model.py) 和 [混合层](../src/kazebox/cuda/blocks.py)。Qwen4 的 40 层中有 30 层 Gated DeltaNet、10 层 QSA；每层从 256 个专家中选 8 个，并保留一个共享专家。
 
 ## 从 Metal 到 CUDA
@@ -59,7 +76,7 @@ LLM.generate / KazeServe
 | [稀疏索引](../src/kazebox/cuda/csrc/index.cu) | 每凑齐 4 个 token 写一次摘要；每页 32 条摘要，最多 3 个尾部 key 随请求保存。超过 512 组后挑出最相关的 512 组，按时间顺序读 KV，再追加未满 4 个的尾部。 |
 | [专家](../src/kazebox/cuda/csrc/grouped.cu)、[混合状态](../src/kazebox/cuda/csrc/hybrid.cu)、[残差](../src/kazebox/cuda/csrc/mixer.cu) | GPU 上选择和归组专家，按路由还原原位置。递归矩阵每个 warp 处理一行，每个 lane 持有 4 个 FP32 值。 |
 
-## 为什么能装下
+## W4 为什么能装下
 
 - [权重加载器](../src/kazebox/cuda/weights.py) 直接映射原始分片。Qwen4 文本主干及路由专家约 18.39 GiB，专家保持 4-bit，加载时只改内存布局，两个阶段共用同一份 64×64 权重块。
 - PLE 词组表约 10.73 GiB，放在主机侧文件映射中。每 token 读取 16 行，每行 16 个权重字加 2 个量化参数字，共 1152 字节，经固定页内存送到显卡。默认预读，`--cold-ple` 关闭预读。文件页可能被操作系统回收；这不是把专家在 SSD 上逐 token 换入换出。
