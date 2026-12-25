@@ -96,6 +96,7 @@ class AsyncEngine:
         self.metrics["max_running"] = max(self.metrics["max_running"], len(scheduler.running))
         self.metrics["preemptions"] = scheduler.preemptions
         self.metrics["prefix_hit_tokens"] = blocks.hits
+        self.metrics["shared_prefix_steps"] = getattr(scheduler, "shared_prefix_steps", 0)
         self.metrics["kv_blocks_used"] = blocks.used
         self.metrics["kv_blocks_limit"] = blocks.max_blocks
         self.metrics["kv_capacity_bytes"] = self.engine.budget.kv_bytes

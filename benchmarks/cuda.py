@@ -77,7 +77,7 @@ def benchmark(args):
         max_num_seqs=max(args.batch),
         max_num_batched_tokens=args.chunk,
         max_context=args.context,
-        enable_prefix_caching=args.prefix,
+        enable_prefix_caching=args.prefix or args.shared_prefix,
         cuda_graphs=not args.eager,
         warm_ple=not args.cold_ple,
     ) as llm:
@@ -97,7 +97,8 @@ def benchmark(args):
                     "revision": model.revision,
                     "chunk": args.chunk,
                     "context": args.context,
-                    "prefix": args.prefix,
+                    "prefix": args.prefix or args.shared_prefix,
+                    "shared_prefix": args.shared_prefix,
                     "graphs": model.graphs,
                 }
             ),
@@ -109,10 +110,17 @@ def benchmark(args):
         for length in args.length:
             for n in args.batch:
                 rows = cuda_prompts(llm.tokenizer, n, length, args.mixed_code)
+                if args.shared_prefix:
+                    for i, row in enumerate(rows):
+                        row[0] = rows[0][0]
+                        row[-1] += i
                 engine.blocks.clear()
                 cold, expected = trial(engine, rows, args.output)
                 runs = []
                 for _ in range(args.repeat):
+                    if args.shared_prefix:
+                        # Measure sharing within this burst, never across iterations.
+                        engine.blocks.clear()
                     stats, tokens = trial(engine, rows, args.output)
                     if tokens != expected:
                         raise AssertionError("Greedy tokens changed on an identical replay")
@@ -142,7 +150,11 @@ if __name__ == "__main__":
     p.add_argument("--chunk", type=int, default=1024)
     p.add_argument("--repeat", type=int, default=3)
     p.add_argument("--eager", action="store_true")
-    p.add_argument("--prefix", action="store_true")
+    prefixes = p.add_mutually_exclusive_group()
+    prefixes.add_argument("--prefix", action="store_true")
+    prefixes.add_argument(
+        "--shared-prefix", action="store_true", help="Cold burst with distinct suffixes"
+    )
     p.add_argument("--cold-ple", action="store_true")
     p.add_argument(
         "--mixed-code", action="store_true", help="Different source files, variable lengths"
@@ -151,6 +163,8 @@ if __name__ == "__main__":
         "--tasks", action="store_true", help="Run the 18 local chat checks instead of timing"
     )
     args = p.parse_args()
+    if args.shared_prefix and args.mixed_code:
+        p.error("Use the fixed inputs to measure shared prefixes")
     if args.output < 2 or args.repeat < 1 or min(args.batch) < 1:
         p.error("Need at least two generated tokens, one request and one timed run")
     benchmark(args)

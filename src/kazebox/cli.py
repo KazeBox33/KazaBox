@@ -101,6 +101,7 @@ def run_batch(directory, args):
             print(
                 f"{args.backend}: requests={len(outputs)}, generated={count}, "
                 f"total={count / elapsed:.2f} tok/s, prefix_hits={llm.engine.blocks.hits}, "
+                f"shared_prefix_steps={llm.engine.scheduler.shared_prefix_steps}, "
                 f"preemptions={llm.engine.scheduler.preemptions}, "
                 f"max_blocks={llm.engine.budget.max_blocks}, "
                 f"kv_budget={llm.engine.budget.kv_bytes / 2**30:.2f} GiB",

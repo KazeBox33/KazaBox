@@ -14,6 +14,7 @@ class CudaBlocks(HybridBlocks):
     def __init__(self, budget, pool):
         super().__init__(budget)
         self.pool_bytes = pool.nbytes
+        self.coalesce_prefix = bool(budget.prefix_slots)
 
     def reuse(self, request):
         if self.prefixes and len(request.tokens) == request.prompt_length:

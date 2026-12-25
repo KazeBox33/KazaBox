@@ -143,6 +143,33 @@ def test_arrival_during_sparse_decode_and_slot_reuse(llm):
         assert tuple(tokens[key]) == llm.generate([prompt], params)[0].token_ids
 
 
+def test_simultaneous_cold_siblings(llm):
+    engine = llm.engine
+    base = fixed_input(llm.tokenizer, 256)
+    rows = [base + [i] for i in (16, 18, 20)]
+    params = SamplingParams(4, ignore_eos=True)
+    before = engine.blocks.hits
+    steps = engine.scheduler.shared_prefix_steps
+    results = llm.generate(rows, params)
+    assert engine.blocks.hits - before == 512
+    assert engine.scheduler.shared_prefix_steps - steps == 1
+    assert engine.blocks.used == 0
+    for row, out in zip(rows, results, strict=True):
+        engine.blocks.prefixes.clear()
+        llm.generate([base], params)
+        assert llm.generate([row], params)[0] == out
+
+
+def test_duplicate_prompts_sample_independently(llm):
+    engine = llm.engine
+    row = fixed_input(llm.tokenizer, 173)
+    before = engine.blocks.hits
+    result = llm.generate([row, row, row], [SamplingParams(i, ignore_eos=True) for i in (1, 2, 3)])
+    assert engine.blocks.hits - before == 346
+    assert [len(x.token_ids) for x in result] == [1, 2, 3]
+    assert len({x.token_ids[0] for x in result}) == 1
+
+
 def test_abort_during_prefill_and_decode(llm):
     e = llm.engine
     params = SamplingParams(6, ignore_eos=True)

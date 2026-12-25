@@ -22,6 +22,27 @@ def blocks(tokens):
     return (tokens + PAGE_SIZE - 1) // PAGE_SIZE
 
 
+def shared_boundary(request, follower):
+    """Stop once at a reusable boundary before admitting a cold sibling."""
+    if len(request.tokens) != request.prompt_length or request.is_prefill_done:
+        return 0
+    a, b = request.tokens, follower.tokens
+    n = min(request.prompt_length, follower.prompt_length)
+    if n < PAGE_SIZE or n <= request.offset or a[:PAGE_SIZE] != b[:PAGE_SIZE]:
+        return 0
+    if n == len(a) and a == b[:n]:
+        return n  # The last partial page and logits can be reused too.
+    # The state includes all preceding tokens, so don't compare isolated pages.
+    lo, hi = 1, n // PAGE_SIZE
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if a[: mid * PAGE_SIZE] == b[: mid * PAGE_SIZE]:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo * PAGE_SIZE if lo * PAGE_SIZE > request.offset else 0
+
+
 class Scheduler:
     def __init__(self, block_manager, max_num_seqs, max_num_batched_tokens):
         self.blocks = block_manager
@@ -31,6 +52,7 @@ class Scheduler:
         self.waiting: deque[Request] = deque()
         self.running: list[Request] = []
         self.preemptions = 0
+        self.shared_prefix_steps = 0
 
     def add(self, request):
         # One request must fit alone, even after losing all prefix hits.
@@ -65,6 +87,18 @@ class Scheduler:
             # Shape-sensitive projections must see the same prompt chunks even
             # when other rows decode. Defer a chunk that doesn't fit this step.
             count = min(remaining, self.fixed_prefill or budget)
+            # A cache hit can only be visible after this forward publishes its state.
+            # Keep FIFO order; never stall decode or replay a preempted output twice.
+            boundary = 0
+            if (
+                getattr(self.blocks, "coalesce_prefix", False)
+                and i + 1 < self.max_num_seqs
+                and i + 1 >= len(self.running)
+                and len(self.waiting) > int(new)
+            ):
+                boundary = shared_boundary(request, self.waiting[int(new)])
+                if boundary:
+                    count = min(count, boundary - request.offset)
             if getattr(self.blocks, "replay", False):
                 # A preempted request must replay the exact prompt tail, then
                 # already-emitted tokens one at a time with decode reductions.
@@ -93,6 +127,9 @@ class Scheduler:
             reserved += extra
             budget -= count
             i += 1
+            if boundary and request.offset + count == boundary:
+                self.shared_prefix_steps += 1
+                break
             if count < remaining:
                 break
         return plan

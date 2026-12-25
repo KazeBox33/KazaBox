@@ -195,3 +195,30 @@ def test_eos_releases_immediately(model, monkeypatch):
         (event,) = engine.step()
         assert event.finish_reason == "eos"
         assert not engine.has_unfinished_requests() and not engine.blocks.used
+
+
+@pytest.mark.parametrize("budget", [64, 128, 256])
+def test_cold_shared_prefill_stops_at_publish_boundary(model, budget):
+    # Exercise CUDA's opt-in policy with a real Metal cache and forward pass.
+    with LLMEngine(model, max_blocks=5, max_num_batched_tokens=budget) as engine:
+        engine.blocks.coalesce_prefix = True
+        common = [8] * 128
+        a, b, c = [engine.add_request(common + [n], fixed(3)) for n in (9, 10, 11)]
+        out = drain(engine)
+        assert engine.scheduler.shared_prefix_steps == 1
+        assert engine.blocks.hits == 2 * 128
+        for key, n in zip((a, b, c), (9, 10, 11), strict=True):
+            ref = generate(model, common + [n], 3, stop_on_eos=False)
+            assert tuple(out[key]) == ref.tokens
+
+
+def test_cancel_prefix_owner_after_publish(model):
+    with LLMEngine(model, max_blocks=4, max_num_batched_tokens=256) as engine:
+        engine.blocks.coalesce_prefix = True
+        common = [10] * 128
+        first = engine.add_request(common + [11], fixed(2))
+        second = engine.add_request(common + [12], fixed(2))
+        assert not engine.step()
+        assert engine.abort_request(first)
+        assert list(drain(engine)) == [second]
+        assert engine.blocks.hits == 128
