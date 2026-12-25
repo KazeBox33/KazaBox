@@ -58,3 +58,25 @@ def test_native_vllm_delta_order_and_empty_prefill():
     stats, result = trial(Engine(), [[1], [2]], SimpleNamespace(max_tokens=2), "run")
     assert result == [[7, 10], [8, 11]]
     assert stats["total_tps"] > 0
+
+
+def test_held_out_prompts_are_unique_and_score_only_before_eos():
+    from benchmarks.local_tasks import TASKS, unseen
+
+    seen = []
+
+    def run(rows, offset):
+        seen.extend(tuple(row) for row in rows)
+        out = [[offset + i, 248046, 998] for i in range(len(rows))]
+        return {"total_tps": 4, "decode_per_request": 3, "ttft_ms": 2, "last_ttft_ms": 5}, out
+
+    tokenizer = SimpleNamespace(
+        encode=lambda s, **_: SimpleNamespace(ids=list(s.encode())),
+        decode=lambda ids: TASKS[ids[0]].expected if len(ids) == 1 else "wrong",
+    )
+    result = unseen(tokenizer, run, 4, 3)
+    assert len(seen) == len(set(seen)) == 18
+    assert result["questions"] == result["match"] == result["eos"] == 16
+    assert result["total_tps"] == 4
+    with pytest.raises(ValueError, match="divides"):
+        unseen(tokenizer, run, 3, 3)

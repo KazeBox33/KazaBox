@@ -27,6 +27,7 @@ def load_llm(directory, args):
         backend=args.backend,
         projections=getattr(args, "projections", None),
         expert_cache_mib=args.expert_cache_mib,
+        expert_host_mib=args.expert_host_mib,
         expert_prefetch=args.expert_prefetch,
         expert_overlap=args.expert_overlap,
         max_context=args.max_context,
@@ -47,7 +48,14 @@ def report_tier(model):
     if tier is not None:
         stats = tier.metrics()
         hits = stats["hit_bytes"] / max(1, stats["requested_bytes"])
-        reads = stats["demand_bytes"] + stats["prefetch_bytes"]
+        reads = stats.get("file_bytes", stats["demand_bytes"]) + stats["prefetch_bytes"]
+        if "host_hit_bytes" in stats:
+            print(
+                f"host: cached={stats['host_cache_bytes'] / 2**20:.1f} MiB "
+                f"hit={stats['host_hit_bytes'] / max(1, stats['demand_bytes']):.1%}, "
+                f"upload={stats['demand_bytes'] / 2**20:.1f} MiB",
+                file=sys.stderr,
+            )
         print(
             f"experts: capacity={stats['capacity_bytes'] / 2**20:.1f} MiB "
             f"(requested={stats['limit_bytes'] / 2**20:.1f} MiB), "
@@ -203,6 +211,12 @@ def main():
             help="CUDA BF16 or Mac Qwen4 hot expert budget, 0 disables retention. Mac W4: 4096 MiB, 2048 above 32K, 1024 above 64K.",
         )
         sub.add_argument(
+            "--expert-host-mib",
+            type=int,
+            default=0,
+            help="Official CUDA BF16: optional pinned host LRU in MiB, allocated on demand",
+        )
+        sub.add_argument(
             "--expert-prefetch",
             action="store_true",
             help="Read predicted expert rows during attention or the preceding decode layer",
@@ -244,6 +258,8 @@ def main():
         args.backend = args.backend or (default_q4 if hybrid else "metal")
         if getattr(args, "lookup_window", 0) and args.backend != "mlx-native":
             raise ValueError("Suffix verification requires Qwen4 with mlx-native")
+        if args.expert_host_mib and not (cuda and snapshot.is_official(directory)):
+            raise ValueError("--expert-host-mib is for official Qwen4 BF16 on CUDA")
         if snapshot.is_official(directory) and not cuda:
             raise ValueError("Official Qwen4 BF16 requires --backend cuda")
         if cuda and hybrid and not (snapshot.is_w4(directory) or snapshot.is_official(directory)):

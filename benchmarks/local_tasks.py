@@ -74,3 +74,53 @@ TASKS = [
         True,
     ),
 ]
+
+
+def unseen(tokenizer, run, batch, output):
+    """Two warm-up questions, then 16 new questions once each. Time fixed output budgets."""
+    from statistics import median
+
+    from benchmarks.common import token_digest
+    from kazebox.cli import encode
+    from kazebox.snapshot import QWEN4
+
+    if batch < 1 or 16 % batch:
+        raise ValueError("Use a batch that divides the 16 held-out questions")
+    rows = [encode(tokenizer, t.prompt, model_id=QWEN4) for t in TASKS]
+    for i in range(2):
+        run([rows[i]], i)
+    generated, measurements = [], []
+    for start in range(2, len(rows), batch):
+        metrics, ids = run(rows[start : start + batch], start)
+        if len(ids) != batch or any(len(row) != output for row in ids):
+            raise ValueError("Expected a complete held-out burst")
+        generated.extend(ids)
+        measurements.append(metrics)
+    answers = []
+    eos = 0
+    for task, ids in zip(TASKS[2:], generated, strict=True):
+        end = next((i for i, tok in enumerate(ids) if tok in (248044, 248046)), output)
+        eos += end < output
+        answers.append(task.assess(tokenizer.decode(ids[:end])))
+    elapsed = sum(batch * output / m["total_tps"] for m in measurements)
+    return {
+        "workload": "unseen",
+        "batch": batch,
+        "output": output,
+        "questions": len(answers),
+        "input_hash": token_digest(rows[2:]),
+        "output_hash": token_digest(generated),
+        "input_tokens": sum(map(len, rows[2:])),
+        "match": sum(t["match"] for t in answers),
+        "eos": eos,
+        "failures": [i for i, t in enumerate(answers) if not t["match"]],
+        "total_tps": round(len(generated) * output / elapsed, 3),
+        "median_burst_ttft_ms": round(median(m["ttft_ms"] for m in measurements), 3),
+        "last_ttft_ms": round(max(m["last_ttft_ms"] for m in measurements), 3),
+        "decode_per_request": round(median(m["decode_per_request"] for m in measurements), 3),
+        **{
+            key: round(sum(m[key] for m in measurements), 1)
+            for key in ("expert_file_mib", "expert_upload_mib")
+            if key in measurements[0]
+        },
+    }

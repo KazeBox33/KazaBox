@@ -8,7 +8,7 @@ from time import perf_counter
 import torch
 
 from benchmarks.common import cuda_prompts, timing, token_digest
-from benchmarks.local_tasks import TASKS
+from benchmarks.local_tasks import TASKS, unseen
 from kazebox import LLM, SamplingParams
 from kazebox.cli import encode
 
@@ -73,6 +73,11 @@ def trial(engine, rows, output):
         stats.update(
             expert_hit_pct=100 * (requested - demand) / max(1, requested),
             expert_upload_mib=demand / 2**20,
+            host_hit_pct=100
+            * (after["host_hit_bytes"] - before["host_hit_bytes"])
+            / max(1, demand),
+            host_cache_mib=after["host_cache_bytes"] / 2**20,
+            expert_file_mib=(after["file_bytes"] - before["file_bytes"]) / 2**20,
             expert_wait_s=after["wait_seconds"] - before["wait_seconds"],
         )
     return stats, list(generated.values())
@@ -90,6 +95,7 @@ def benchmark(args):
         cuda_graphs=not args.eager,
         warm_ple=not args.cold_ple,
         expert_cache_mib=args.expert_cache_mib,
+        expert_host_mib=args.expert_host_mib,
     ) as llm:
         engine = llm.engine
         model = engine.model
@@ -119,6 +125,13 @@ def benchmark(args):
             ),
             flush=True,
         )
+        if args.unseen:
+
+            def run(rows, _):
+                return trial(engine, rows, args.output)
+
+            print(json.dumps(unseen(llm.tokenizer, run, args.batch[0], args.output)), flush=True)
+            return
         if args.tasks:
             check_tasks(llm)
             return
@@ -157,6 +170,7 @@ def benchmark(args):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--unseen", action="store_true", help="16 held-out local chat questions")
     p.add_argument("--model", default="Qwen4-35B-A3B-4bit")
     p.add_argument("--length", type=int, nargs="+", default=[128, 1024])
     p.add_argument("--batch", type=int, nargs="+", default=[1, 2, 4])
@@ -166,6 +180,7 @@ if __name__ == "__main__":
     p.add_argument("--repeat", type=int, default=3)
     p.add_argument("--eager", action="store_true")
     p.add_argument("--expert-cache-mib", type=int)
+    p.add_argument("--expert-host-mib", type=int, default=0)
     p.add_argument("--no-coalesce", action="store_true", help="Control for --shared-prefix")
     prefixes = p.add_mutually_exclusive_group()
     prefixes.add_argument("--prefix", action="store_true")
@@ -180,6 +195,10 @@ if __name__ == "__main__":
         "--tasks", action="store_true", help="Run the 18 local chat checks instead of timing"
     )
     args = p.parse_args()
+    if args.unseen and (
+        len(args.batch) != 1 or args.tasks or args.prefix or args.shared_prefix or args.mixed_code
+    ):
+        p.error("--unseen needs one batch size and no other workload or prefix cache")
     if args.shared_prefix and args.mixed_code:
         p.error("Use the fixed inputs to measure shared prefixes")
     if args.output < 2 or args.repeat < 1 or min(args.batch) < 1:

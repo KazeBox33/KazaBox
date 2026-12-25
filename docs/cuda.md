@@ -45,6 +45,18 @@ KAZEBOX_TEST_BF16=1 python -m pytest -q tests/cuda/test_official.py
 2. 短语表有 128 块，约 40.96 GB。每个 token 用当前词和前两个词算 16 个行号，按全局行号定位分片和行内地址。每个 token 只传 16 × 128 × 2 = 4096 字节，不含文件系统读放大。
 3. [ExpertBank](../src/kazebox/cuda/tier.py) 只处理路由实际选中的专家。比如两条请求都选中第 7 号专家，先把它们排到一起，权重只搬一次，矩阵乘后再按原位置放回。未命中时，gate/up 和 down 共 6 MiB，合并成一次传输。命中时直接用 GPU 缓存。
 4. 先给 KV、递归状态和工作区留空间，再均分专家槽位。可用 `--expert-cache-mib 8192` 限制显存缓存，设为 0 只用临时行。宽 prefill 命中数超过容量时，先算完命中行再淘汰，剩余专家仍全部计算。这个动态路径不捕获整步 CUDA Graph。冷读速度依赖存储，尤其是网络盘。
+5. 可选 `--expert-host-mib` 为主机锁页内存设上限。默认 0，只轮换 4 个上传缓冲区；正数按需分配，按「层号、专家号」查 LRU，复用前等上一次 DMA 读完。GPU 淘汰后再命中主机，仍需走 PCIe，但不用再从文件取。启动时检查可用内存和 Linux 容器限额，预算过大时拒绝；锁页内存不能由系统回收。
+
+例如在 60 GiB 内存、24 GiB 显存的独占机器上，可尝试 `--expert-host-mib 46080`。这不是最低要求。主机和显存会保留部分重复行，重复输入命中率高不代表换题也快。基准里的 `expert_file_mib` 是逻辑读取量，包含操作系统页缓存命中，不等于物理磁盘流量。
+
+同权重对照用两个独立的 Python 环境，按顺序运行。第一条用本项目的 PyTorch 环境，第二条在安装 vLLM 的环境中运行，项目源码需在 `PYTHONPATH`。vLLM 使用原生调度器、专家 CPU offload 和 PLE 磁盘映射，按卡上余量调整参数。两边都关闭前缀复用。
+
+```bash
+python -m benchmarks.cuda --model Qwen/Qwen4-35B-A3B --expert-host-mib 46080 --unseen --batch 4 --output 16
+python -m benchmarks.cuda_vllm --model Qwen/Qwen4-35B-A3B --offload 45 --memory 0.965 --unseen --batch 4 --output 16
+```
+
+`--unseen` 用两题预热，再顺序发送 16 道不同的本地小题，每题一次。为固定工作量，计时忽略 EOS，检查答案只取首次 EOS 前的文本。吞吐按所有测量批的总耗时计算。固定合成负载则将 `--unseen --batch 4 --output 16` 换成 `--length 32 128 --batch 1 4 --output 32 --repeat 3`。默认检测重复回放输出一致性；若 vLLM 不一致，`--report-divergence` 仅用于定位差异，不能当作通过。
 
 ## 先看这条链
 

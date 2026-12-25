@@ -12,7 +12,7 @@ from torch.nn import functional as F  # noqa: E402
 from kazebox import LLM, SamplingParams, snapshot  # noqa: E402
 from kazebox.cli import encode  # noqa: E402
 from kazebox.cuda.official import Dense, OfficialReader, ShardedPhrases  # noqa: E402
-from kazebox.cuda.tier import ExpertBank, ExpertTier  # noqa: E402
+from kazebox.cuda.tier import ExpertBank, ExpertTier, HostRows, host_budget  # noqa: E402
 from kazebox.cuda.weights import _shard  # noqa: E402
 
 
@@ -131,3 +131,41 @@ def test_official_chat_and_cache():
         assert llm.generate([tokens], SamplingParams(6)) == result
         assert model.tier.metrics()["hit_bytes"] > before["hit_bytes"]
         assert llm.engine.blocks.used == 0
+
+
+@pytest.mark.parametrize("limit", [-1, 1.5, True, 1 << 40])
+def test_host_budget_rejects_invalid_and_unavailable(limit):
+    with pytest.raises(ValueError):
+        host_budget(limit)
+
+
+def test_host_lru_is_bounded_and_keys_include_layer():
+    host = HostRows(12, 24, pin=False)
+    a, b = np.arange(4, dtype=np.int16), np.arange(2, dtype=np.int16)
+    first, _ = host.fetch((0, 2), a, b)
+    second, _ = host.fetch((1, 2), a + 1, b)
+    assert first.data_ptr() != second.data_ptr()
+    assert host.fetch((0, 2), a, b)[0] is first
+    reused, _ = host.fetch((2, 2), a + 2, b)
+    assert reused.data_ptr() == second.data_ptr()
+    assert list(host.cache) == [(0, 2), (2, 2)]
+    assert host.hits == 12
+    assert reused.tolist() == [2, 3, 4, 5, 0, 1]
+
+
+@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+def test_host_hit_after_gpu_eviction(device):
+    gate_up = torch.randn(3, 16, 32).bfloat16()
+    down = torch.randn(3, 32, 8).bfloat16()
+    bank = ExpertBank(gate_up.view(torch.int16).numpy(), down.view(torch.int16).numpy())
+    tier = ExpertTier([bank], bank.row_bytes, host_mib=1, device=device)
+    x = torch.randn(1, 32, dtype=torch.bfloat16, device=device)
+    results = [bank(x, torch.tensor([[i]], device=device), 1) for i in [0, 1, 0, 0]]
+    torch.testing.assert_close(results[0], results[-1], rtol=0, atol=0)
+    stats = tier.metrics()
+    assert stats["hit_bytes"] == stats["host_hit_bytes"] == bank.row_bytes
+    assert stats["file_bytes"] == stats["host_cache_bytes"] == bank.row_bytes * 2
+    assert (
+        stats["requested_bytes"]
+        == stats["file_bytes"] + stats["host_hit_bytes"] + stats["hit_bytes"]
+    )

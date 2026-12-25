@@ -6,6 +6,7 @@ from statistics import median
 from time import perf_counter
 
 from benchmarks.common import cuda_prompts, timing, token_digest
+from benchmarks.local_tasks import unseen
 from kazebox import snapshot
 
 
@@ -81,16 +82,33 @@ def benchmark(args):
         detokenize=False,
         output_kind=RequestOutputKind.DELTA,
     )
+    if args.unseen:
+
+        def run(rows, tag):
+            return trial(llm.llm_engine, rows, params, tag)
+
+        print(json.dumps(unseen(tokenizer, run, args.batch[0], args.output)), flush=True)
+        return
     for length in args.length:
         for n in args.batch:
             prompts = cuda_prompts(tokenizer, n, length, args.mixed_code)
             tag = f"{length}-{n}"
             cold, expected = trial(llm.llm_engine, prompts, params, tag)
             runs = []
+            divergence = []
             for i in range(args.repeat):
                 metrics, outputs = trial(llm.llm_engine, prompts, params, f"{tag}-{i}")
                 if outputs != expected:
-                    raise AssertionError("Greedy tokens changed on an identical replay")
+                    if not args.report_divergence:
+                        raise AssertionError("Greedy tokens changed on an identical replay")
+                    for j, (reference, actual) in enumerate(zip(expected, outputs, strict=True)):
+                        if reference != actual:
+                            first = next(
+                                k
+                                for k, (a, b) in enumerate(zip(reference, actual, strict=True))
+                                if a != b
+                            )
+                            divergence.append([i, j, first])
                 runs.append(metrics)
             print(
                 json.dumps(
@@ -100,6 +118,7 @@ def benchmark(args):
                         "output": args.output,
                         "repeats": len(runs),
                         "input_hash": token_digest(prompts),
+                        "divergence": divergence,
                         "output_hash": token_digest(expected),
                         "first_run_ttft_ms": round(cold["ttft_ms"], 3),
                         **{k: round(median(r[k] for r in runs), 3) for k in runs[0]},
@@ -121,8 +140,16 @@ if __name__ == "__main__":
     p.add_argument("--memory", type=float, default=0.95)
     p.add_argument("--offload", type=float, default=49)
     p.add_argument("--eager", action="store_true")
+    p.add_argument(
+        "--report-divergence",
+        action="store_true",
+        help="Diagnostic only: report [repeat, request, first changed token] instead of failing",
+    )
     p.add_argument("--mixed-code", action="store_true")
+    p.add_argument("--unseen", action="store_true", help="16 held-out local chat questions")
     args = p.parse_args()
+    if args.unseen and (len(args.batch) != 1 or args.mixed_code):
+        p.error("--unseen needs one batch size and no other workload")
     if args.output < 2 or args.repeat < 1 or min(args.batch) < 1:
         p.error("Need at least two generated tokens, one request and one timed run")
     benchmark(args)

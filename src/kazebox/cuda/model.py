@@ -21,7 +21,14 @@ class Qwen4Cuda(Decoder):
     eos_token_ids = frozenset((Shape.eos, Shape.boundary))
 
     def __init__(
-        self, path, *, max_context=None, graphs=True, warm_ple=True, expert_cache_mib=None
+        self,
+        path,
+        *,
+        max_context=None,
+        graphs=True,
+        warm_ple=True,
+        expert_cache_mib=None,
+        expert_host_mib=0,
     ):
         shape = Shape(limit=Shape.limit if max_context is None else max_context)
         if type(shape.limit) is not int:
@@ -29,11 +36,12 @@ class Qwen4Cuda(Decoder):
         path = Path(path)
         self.streamed = is_official(path)
         self.expert_cache_mib = expert_cache_mib
+        self.expert_host_mib = expert_host_mib
         if self.streamed:
             self.revision = BF16_REVISION
             reader = OfficialReader.open(path, shape)
         else:
-            if expert_cache_mib is not None:
+            if expert_cache_mib is not None or expert_host_mib:
                 raise ValueError("CUDA W4 keeps all experts resident")
             reader = Reader.open(path, shape)
         # A conditional host upload cannot be recorded in a static decode graph.
@@ -52,7 +60,9 @@ class Qwen4Cuda(Decoder):
     def cache_projections(self, available):
         if self.streamed:
             banks = [layer.moe.bank for layer in self.layers]
-            self.tier = ExpertTier(banks, available, self.expert_cache_mib)
+            self.tier = ExpertTier(
+                banks, available, self.expert_cache_mib, host_mib=self.expert_host_mib
+            )
             return
         # Benefit per byte: long-K mixers, attention outputs, mixer up, shared MLP.
         mixers = [block for layer in self.layers for block in (layer.in_mix, layer.out_mix)]
