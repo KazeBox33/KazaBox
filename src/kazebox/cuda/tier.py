@@ -1,6 +1,7 @@
 """Stream only distinct routed BF16 experts. A row is [gate; up; flattened down]."""
 
 from collections import OrderedDict
+from contextlib import nullcontext
 from pathlib import Path
 from time import perf_counter
 
@@ -77,7 +78,17 @@ class HostRows:
 class ExpertTier:
     """GPU slots plus a lazy host LRU or an exclusive GPU/host partition."""
 
-    def __init__(self, banks, available, cache_mib=None, *, host_mib=0, warm=False, device="cuda"):
+    def __init__(
+        self,
+        banks,
+        available,
+        cache_mib=None,
+        *,
+        host_mib=0,
+        warm=False,
+        overlap=False,
+        device="cuda",
+    ):
         if cache_mib is not None and (type(cache_mib) is not int or cache_mib < 0):
             raise ValueError("Expert cache size must be a nonnegative integer")
         self.device = torch.device(device)
@@ -85,15 +96,25 @@ class ExpertTier:
         self.width = banks[0].row_bytes
         self.requested = self.hits = self.capacity = 0
         self.warm = warm
+        if overlap and (not warm or self.device.type != "cuda"):
+            raise ValueError("--expert-overlap requires --warm-experts on CUDA")
+        self.overlap_layers = 0
+        self.transfer = torch.cuda.Stream(device=self.device) if overlap else None
         self.demoted = 0
         self.wait = 0.0
         rows = min(self.limit, available) // self.width
         rows = min(rows, sum(len(b.gate_up) for b in banks))
         slots, extra = divmod(rows, len(banks))
         # Tiny per-expert allocations fragment the CUDA allocator on repeated evictions.
-        # One transient row in the runtime workspace serves non-admitted experts.
-        self.storage = torch.empty((rows + 1, self.width // 2), device=device, dtype=torch.bfloat16)
+        # In overlap mode two eight-row buffers (96 MiB total) alternate in the workspace.
+        buffers, group = (2, 8) if overlap else (1, 1)
+        self.storage = torch.empty(
+            (rows + buffers * group, self.width // 2), device=device, dtype=torch.bfloat16
+        )
+        self.staging = [list(g.unbind()) for g in self.storage[rows:].split(group)]
         self.scratch = self.storage[-1]
+        if self.transfer:
+            self.storage.record_stream(self.transfer)
         offset = 0
         for i, bank in enumerate(banks):
             if bank.row_bytes != self.width:
@@ -137,21 +158,49 @@ class ExpertTier:
         if self.host.pin:
             torch.cuda.current_stream(self.device).synchronize()
 
-    def exchange(self, bank, expert, victim):
-        """In one stream, read the host row before reusing it for the evicted row."""
-        key = (bank.layer, expert)
-        host, event = self.host.cache[key]
-        self.host.hits += self.width
-        weights = self.scratch
-        weights.copy_(host.view(torch.bfloat16), non_blocking=True)
-        if victim is not None:
-            old = bank.cached.pop(victim)
-            host.view(torch.bfloat16).copy_(old, non_blocking=True)
-            del self.host.cache[key]
-            self.host.cache[bank.layer, victim] = host, event
-            self.scratch = old
-            self.demoted += self.width
-        return weights
+    def exchange(self, bank, hits, misses, keep, run):
+        """Overlap copies with hits and the previous group. Never copy a guessed route."""
+        size = len(self.staging[0])
+        compute = torch.cuda.current_stream(self.device) if self.transfer else None
+        self.host.hits += len(misses) * self.width
+        self.overlap_layers += int(bool(self.transfer and misses and (hits or len(misses) > size)))
+
+        def upload(start):
+            slots = self.staging[(start // size) % len(self.staging)]
+            if self.transfer:
+                # The previous user of these slots must finish before we overwrite them.
+                self.transfer.wait_stream(compute)
+            with torch.cuda.stream(self.transfer) if self.transfer else nullcontext():
+                for expert, dest in zip(misses[start : start + size], slots, strict=False):
+                    host, _ = self.host.cache[bank.layer, expert]
+                    dest.copy_(host.view(torch.bfloat16), non_blocking=True)
+
+        if misses:
+            upload(0)
+        for expert in hits:
+            run(expert, bank.cached[expert])
+        victims = bank.cached.keys() - keep
+        for start in range(0, len(misses), size):
+            if self.transfer:
+                compute.wait_stream(self.transfer)
+                if start + size < len(misses):
+                    upload(start + size)
+            elif start:
+                upload(start)
+            slots = self.staging[(start // size) % len(self.staging)]
+            for j, expert in enumerate(misses[start : start + size]):
+                weights = slots[j]
+                if expert in keep:
+                    # The source host slot is now free; give it to the old GPU resident.
+                    victim = victims.pop()
+                    old = bank.cached.pop(victim)
+                    entry = self.host.cache.pop((bank.layer, expert))
+                    entry[0].view(torch.bfloat16).copy_(old, non_blocking=True)
+                    self.host.cache[bank.layer, victim] = entry
+                    slots[j] = old
+                    bank.cached[expert] = weights
+                    self.demoted += self.width
+                run(expert, weights)
 
     def upload(self, bank, expert, dest):
         start = perf_counter()
@@ -175,7 +224,7 @@ class ExpertTier:
             "demotion_bytes": self.demoted,
             "prefetch_bytes": 0,
             "wait_seconds": self.wait,
-            "overlap_layers": 0,
+            "overlap_layers": self.overlap_layers,
         }
 
 
@@ -207,27 +256,21 @@ class ExpertBank:
             out[lo:hi] = F.linear(F.silu(gate) * up, down.view(self.down.shape[1:]))
 
         # Consume hits before eviction: an active expert can lose its slot on a wide prefill.
-        misses = []
-        for expert in spans:
-            if expert in self.cached:
-                self.tier.hits += self.row_bytes
+        hits = [e for e in spans if e in self.cached]
+        misses = [e for e in spans if e not in self.cached]
+        self.tier.hits += self.row_bytes * len(hits)
+        if self.tier.warm:
+            self.tier.exchange(self, hits, misses, keep, run)
+        else:
+            for expert in hits:
                 run(expert, self.cached[expert])
-            else:
-                misses.append(expert)
-        victims = self.cached.keys() - keep
-        if not self.tier.warm:
-            for victim in victims:
+            for victim in self.cached.keys() - keep:
                 self.free.append(self.cached.pop(victim))
-        for expert in misses:
-            if self.tier.warm:
-                weights = self.tier.exchange(
-                    self, expert, victims.pop() if expert in keep else None
-                )
-            else:
+            for expert in misses:
                 weights = self.free.pop() if expert in keep else self.tier.scratch
                 self.tier.upload(self, expert, weights)
-            run(expert, weights)
-            if expert in keep:
-                self.cached[expert] = weights
+                run(expert, weights)
+                if expert in keep:
+                    self.cached[expert] = weights
         self.policy.resident = set(self.cached)
         return torch.empty_like(out).index_copy_(0, indices, out).view(*ids.shape, x.shape[-1])

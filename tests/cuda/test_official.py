@@ -256,3 +256,37 @@ def test_cgroup_guard_counts_shared_pinned_memory(tmp_path, monkeypatch):
     (tmp_path / "memory.stat").write_text(f"anon {1 << 30}\nshmem {43 << 30}\n")
     with pytest.raises(ValueError, match="Not enough host RAM"):
         host_budget(16000)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Two CUDA streams")
+def test_double_buffered_experts_match_serial_across_reuse():
+    torch.manual_seed(137)
+    gate_up = torch.randn(41, 64, 128).bfloat16().view(torch.int16).numpy()
+    down = torch.randn(41, 128, 32).bfloat16().view(torch.int16).numpy()
+    serial, parallel = [ExpertBank(gate_up, down) for _ in range(2)]
+    budget = serial.row_bytes * 12
+    for bank in [serial, parallel]:
+        ExpertTier([bank], budget, host_mib=2, warm=True, overlap=bank is parallel)
+    with torch.cuda.stream(torch.cuda.Stream()):
+        for n in [2, 103, 27, 12, 91, 1] * 3:
+            x = torch.randn(n, 128, device="cuda", dtype=torch.bfloat16)
+            routes = torch.randint(41, (n, 8), device="cuda")
+            a, b = [bank(x, routes, n) for bank in (serial, parallel)]
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
+            assert serial.cached.keys() == parallel.cached.keys()
+            assert serial.tier.host.cache.keys() == parallel.tier.host.cache.keys()
+            slots = [
+                *parallel.cached.values(),
+                *parallel.tier.staging[0],
+                *parallel.tier.staging[1],
+            ]
+            assert len({t.data_ptr() for t in slots}) == 12 + 16
+    assert parallel.tier.metrics()["overlap_layers"] > 0
+    assert parallel.tier.metrics()["file_bytes"] == 0
+    assert parallel.tier.metrics()["demotion_bytes"] == serial.tier.metrics()["demotion_bytes"] > 0
+
+
+def test_overlap_rejects_missing_exclusive_residency():
+    bank = ExpertBank(np.zeros((2, 4, 4), np.int16), np.zeros((2, 4, 2), np.int16))
+    with pytest.raises(ValueError, match="--warm-experts"):
+        ExpertTier([bank], bank.row_bytes, device="cpu", overlap=True)

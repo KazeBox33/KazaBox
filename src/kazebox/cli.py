@@ -230,7 +230,7 @@ def main():
         sub.add_argument(
             "--expert-overlap",
             action="store_true",
-            help="Run hot experts while reading exact misses for decode and short verification windows",
+            help="Run hot experts during uploads (CUDA: use with --warm-experts; Mac: short windows)",
         )
     check = actions.add_parser(
         "verify", help="Verify local weights and tokenizer against pinned hashes"

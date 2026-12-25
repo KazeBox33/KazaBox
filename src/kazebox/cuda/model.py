@@ -31,6 +31,7 @@ class Qwen4Cuda(Decoder):
         expert_cache_mib=None,
         expert_host_mib=0,
         warm_experts=False,
+        expert_overlap=False,
     ):
         shape = Shape(limit=Shape.limit if max_context is None else max_context)
         if type(shape.limit) is not int:
@@ -40,11 +41,12 @@ class Qwen4Cuda(Decoder):
         self.expert_cache_mib = expert_cache_mib
         self.expert_host_mib = expert_host_mib
         self.warm_experts = warm_experts
+        self.expert_overlap = expert_overlap
         if self.streamed:
             self.revision = BF16_REVISION
             reader = OfficialReader.open(path, shape)
         else:
-            if expert_cache_mib is not None or expert_host_mib or warm_experts:
+            if expert_cache_mib is not None or expert_host_mib or warm_experts or expert_overlap:
                 raise ValueError("CUDA W4 keeps all experts resident")
             reader = Reader.open(path, shape)
         # A conditional host upload cannot be recorded in a static decode graph.
@@ -69,6 +71,7 @@ class Qwen4Cuda(Decoder):
                 self.expert_cache_mib,
                 host_mib=self.expert_host_mib,
                 warm=self.warm_experts,
+                overlap=self.expert_overlap,
             )
             return
         # Benefit per byte: long-K mixers, attention outputs, mixer up, shared MLP.

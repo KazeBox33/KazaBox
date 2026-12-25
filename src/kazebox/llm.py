@@ -45,14 +45,15 @@ class LLM:
             official = snapshot.is_official(directory)
             if hybrid and not (official or snapshot.is_w4(directory)):
                 raise ValueError("CUDA requires Qwen4-35B-A3B-4bit or official BF16")
+            if expert_overlap and not warm_experts:
+                raise ValueError("--expert-overlap requires --warm-experts on CUDA")
             if (
                 projections not in (None, "off")
                 or (not official and expert_cache_mib is not None)
                 or expert_prefetch
-                or expert_overlap
             ):
                 raise ValueError(
-                    "CUDA supports --expert-cache-mib only for official BF16; other streaming flags require MLX"
+                    "Use --expert-cache-mib only for official CUDA BF16. Prefetch and projection fusion require MLX"
                 )
             if hybrid:
                 from kazebox.cuda.model import Qwen4Cuda
@@ -65,6 +66,7 @@ class LLM:
                     expert_cache_mib=expert_cache_mib,
                     expert_host_mib=expert_host_mib,
                     warm_experts=warm_experts,
+                    expert_overlap=expert_overlap,
                 )
             else:
                 from kazebox.cuda.qwen3 import Qwen3Cuda

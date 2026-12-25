@@ -57,11 +57,14 @@ kazebox serve --backend cuda --model Qwen/Qwen4-35B-A3B --expert-host-mib 46080 
 
 交换过程只需要一个额外的 GPU 行：先把选中的主机专家复制到临时行，再把淘汰的显存专家写回刚腾出的主机位置，最后将旧显存位置作为下一个临时行。所有操作在同一条 CUDA 流中按序完成。为避免偶尔命中的专家引起双向搬运，只有当候选专家的衰减热度比旧专家高出 1.25 才会交换，否则算完即释放临时行。不会跳过任何路由，也不改变权重精度。
 
+可在 `--warm-experts` 上加 `--expert-overlap`：把单行临时区换成两组各 8 个专家的缓冲区（共 96 MiB）。路由确定后，传输流上传第 1 组，计算流先算显存命中项；随后一边算第 1 组，一边传第 2 组。两条流在读取新数据和覆盖旧槽位前都要等待对方，不预测路由。并发时收益更明显；单请求只缺一两个专家时，同步开销可能抵消收益。
+
 同权重对照用两个独立的 Python 环境，按顺序运行。第一条用本项目的 PyTorch 环境，第二条在安装 vLLM 的环境中运行，项目源码需在 `PYTHONPATH`。vLLM 使用原生调度器、专家 CPU offload 和 PLE 磁盘映射，按卡上余量调整参数。两边都关闭前缀复用。
 
 ```bash
 python -m benchmarks.cuda --model Qwen/Qwen4-35B-A3B --expert-host-mib 46080 --unseen --batch 4 --output 16
 python -m benchmarks.cuda --model Qwen/Qwen4-35B-A3B --expert-host-mib 46080 --warm-experts --unseen --batch 4 --output 16
+python -m benchmarks.cuda --model Qwen/Qwen4-35B-A3B --expert-host-mib 46080 --warm-experts --expert-overlap --unseen --batch 4 --output 16
 python -m benchmarks.cuda_vllm --model Qwen/Qwen4-35B-A3B --offload 45 --memory 0.965 --unseen --batch 4 --output 16
 ```
 
