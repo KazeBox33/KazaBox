@@ -116,3 +116,72 @@ def test_queued_chat_rejects_early_stop_or_tokens_after_eos(ids):
     tokenizer = SimpleNamespace(encode=lambda s, **_: SimpleNamespace(ids=list(s.encode())))
     with pytest.raises(ValueError, match="first EOS"):
         unseen(tokenizer, lambda rows, _: ({}, [ids] * len(rows)), 4, 3, queued=True)
+
+
+def test_strata_batch_pairs_first_tokens_with_interleaved_slots():
+    from io import StringIO
+
+    from benchmarks.cuda_strata import trial as strata_trial
+
+    lines = [
+        "T 71",
+        "DONE 1 0 0 0 0 0 0 0",
+        "BADM 1 1",
+        "T 51",
+        "DONE 1 0 0 0 0 0 0 0",
+        "BADM 0 1",
+        "BT 1 72",
+        "BT 0 52",
+        "BT 0 53",
+        "BDONE 0 3 length 5",
+        "BT 1 73",
+        "BDONE 1 3 length 8",
+    ]
+    child = SimpleNamespace(stdin=StringIO(), stdout=StringIO("\n".join(lines)))
+    stats, outputs = strata_trial(child, [[2, 3], [4]], 3)
+    assert outputs == [[51, 52, 53], [71, 72, 73]]
+    assert child.stdin.getvalue() == "BGEN 0 3 2,3\nBGEN 1 3 4\n"
+    assert stats["total_tps"] > 0
+    child.stdout = StringIO("\n".join(lines[:-1]))
+    with pytest.raises(RuntimeError, match="closed"):
+        strata_trial(child, [[2, 3], [4]], 3)
+
+
+def test_strata_single_and_draft_rejection():
+    from io import StringIO
+
+    from benchmarks.cuda_strata import trial as strata_trial
+
+    child = SimpleNamespace(stdin=StringIO(), stdout=StringIO("T 2\nT 3\nDONE 2 0 0 0 0 0 0 0\n"))
+    assert strata_trial(child, [[1]], 2)[1] == [[2, 3]]
+    child.stdout = StringIO("T 2\nT 3\nDONE 2 0 0 0 0 0 0 1\n")
+    with pytest.raises(RuntimeError, match="Unexpected prefix or draft"):
+        strata_trial(child, [[1]], 2)
+
+
+def test_strata_continuous_slot_reuse_preserves_original_order():
+    from io import StringIO
+
+    from benchmarks.cuda_strata import trial as strata_trial
+
+    lines = [
+        "T 10",
+        "DONE 1 0 0 0 0 0 0 0",
+        "BADM 0 1",
+        "T 20",
+        "DONE 1 0 0 0 0 0 0 0",
+        "BADM 1 1",
+        "BT 1 248046",
+        "BDONE 1 2 stop 4",
+        "T 248044",
+        "DONE 1 0 0 0 0 0 0 0",
+        "BADM 1 0",
+        "BT 0 11",
+        "BT 0 248044",
+        "BDONE 0 3 stop 8",
+    ]
+    child = SimpleNamespace(stdin=StringIO(), stdout=StringIO("\n".join(lines)))
+    stats, outputs = strata_trial(child, [[8], [9], [7]], 8, slots=2, queued=True)
+    assert outputs == [[10, 11, 248044], [20, 248046], [248044]]
+    assert child.stdin.getvalue().splitlines() == ["BGEN 0 8 8", "BGEN 1 8 9", "BGEN 1 8 7"]
+    assert stats["total_tps"] > 0 and stats["median_finish_ms"] >= stats["ttft_ms"]

@@ -121,7 +121,9 @@ LLM.generate / KazeServe
 
 ## 4090 D 实测
 
-2026-12-25，单张 4090 D。下面是**两套实际部署方案**，不是同一份权重的纯框架排名。KazeBox 使用上面的社区 W4/G64 和 BF16 KV；[Strata](https://github.com/Niko1221/Strata/tree/b931c30634583e5db46bb8ef95433b13d588c249) 用 Compact Q4S、PLE Q4 和 FP16 KV。两边都是 Qwen4-35B-A3B，路由专家全驻显存。未跑同卡、可比的 vLLM 或 Basalt，不据此推断它们的速度。
+新实验见 [官方 BF16 同权重对照，以及量化版部署对照](cuda-benchmark.md)。本节保留较早的量化版记录。
+
+2026-12-25，单张 4090 D。下面是**两套实际部署方案**，不是同一份权重的纯框架排名。KazeBox 使用上面的社区 W4/G64 和 BF16 KV；[Strata](https://github.com/Niko1221/Strata/tree/b931c30634583e5db46bb8ef95433b13d588c249) 用 Compact Q4S、PLE Q4 和 FP16 KV。两边都是 Qwen4-35B-A3B，路由专家全驻显存。没有以这两份量化权重测试 vLLM 或 Basalt。
 
 每对数字是 **KazeBox / Strata**。主测每条生成 200 个 token，先预热 1 轮再取 3 轮中位数。最后一列只比较总吞吐。
 

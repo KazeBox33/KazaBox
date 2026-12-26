@@ -5,6 +5,8 @@
 
 **P7 · 单卡 CUDA：** 在 RTX 4090 D 上运行 Qwen4-35B-A3B 官方 BF16、社区 W4/G64 和 TinyLLM 的 Qwen3-4B W4/G128。PyTorch 通过 C++ 注册手写 CUDA 算子，复用已有调度器、前缀复用和本地服务。默认使用社区 W4，`--model Qwen/Qwen4-35B-A3B` 使用官方原版并按需换入专家，显式指定 `--model Qwen3-4B` 切换模型。[Linux 安装、算子导读和实测](docs/cuda.md)
 
+**官方 BF16 分层推理：** 显存与主机内存分放专家，词组表留在磁盘。支持变长合批和双缓冲传输。单卡、4 个槽位，16 道不同的本地小题一次入队、按 EOS 停止，KazeBox / vLLM 整队完成时间为 12.82 / 16.67 秒，两边归一化匹配均为 13/16，输出长度不同。[官方原版与 vLLM、量化部署与 Strata 对照](docs/cuda-benchmark.md)
+
 **P1 已实现：** 在 Apple Silicon 上，用一份 Qwen3-4B W4/G128 权重，对比自研 Metal、同一模型的 MLX 算子和官方 MLX-LM 生成循环。支持单请求流式输出、贪心解码、分块预填充、按页寻址的 KV 缓存和 EOS 停止。
 
 **多请求框架：** 先移植 TinyLLM Week 3 的固定槽位循环，再提供 `LLM.generate` 和 `LLMEngine.step`。支持连续批处理、decode 优先、异长拼接、按 token 和 KV 页调度、完整前缀复用、抢占重算和取消。[学习顺序与示例](docs/batching.md) · [对照 vLLM Metal](docs/batch-benchmark.md)

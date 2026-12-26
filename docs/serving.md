@@ -1,6 +1,19 @@
 # P5：从一个 HTTP 请求读懂 KazeServe
 
-以下以 Qwen3 为例。使用 Qwen4 时，在服务命令后加 `--model Qwen4-35B-A3B`，请求中的 `model` 也改成 `Qwen4-35B-A3B`。一次启动只常驻一个模型。Qwen4 使用混合会话状态，不使用这里的 Qwen3 分页内核；并发上限、缓存和性能差异见 [P2 导读](qwen4.md)。
+一次启动只常驻一个模型。Qwen4 的 HTTP 请求都使用 `"model":"Qwen4-35B-A3B"`，具体权重由启动命令选择。可以先访问 `GET /v1/models` 确认服务返回的模型名。
+
+## Linux 单卡 CUDA
+
+按 [CUDA 导读](cuda.md) 安装和准备权重，下面两条命令任选一条。第一条用社区 W4，第二条用官方 BF16 分层推理，参数来自 24 GB 显卡、60 GiB 主机内存上限的独占环境。主机内存不足时，去掉 `--expert-host-mib 46080 --warm-experts --expert-overlap` 可改为按需读取专家，但需要更多文件 I/O。
+
+```bash
+kazebox serve --backend cuda --max-num-seqs 4 --max-context 4096 --no-prefix-cache
+kazebox serve --backend cuda --model Qwen/Qwen4-35B-A3B --expert-host-mib 46080 --warm-experts --expert-overlap --max-num-seqs 4 --max-num-batched-tokens 1024 --max-context 4096 --no-prefix-cache
+```
+
+## Mac 与请求示例
+
+以下以 Mac 上的 Qwen3 为例。使用 Mac 混合量化 Qwen4 时，在服务命令后加 `--model Qwen4-35B-A3B`。Qwen4 使用混合会话状态，不使用这里的 Qwen3 分页内核；并发上限、缓存和性能差异见 [P2 导读](qwen4.md)。
 
 要用社区 4-bit 权重，启动时将模型改为 `--model Qwen4-35B-A3B-4bit`，请求名仍是 `Qwen4-35B-A3B`。专家缓存默认最多 4 GiB，受系统可用内存和上下文预算限制。看 `/metrics` 中的 `kazebox_expert_capacity_bytes`（实际预算）、`kazebox_expert_cache_bytes`（已存热行）和 `kazebox_expert_wait_seconds`（累计等待读取时长）。[分层策略与实测](tiering.md)。
 
@@ -12,7 +25,7 @@ Qwen4 的常规服务使用 `mlx-hybrid`。以首 token 速度优先时改用 `k
 uv run --locked kazebox serve --port 8000
 ```
 
-另开终端。去掉 `"stream": true` 和 `stream_options` 可一次拿到完整 JSON。
+另开终端。CUDA 和 Mac 共用以下接口；如果服务运行的是 Qwen4，把请求中的 `Qwen3-4B` 换成 `Qwen4-35B-A3B`。去掉 `"stream": true` 和 `stream_options` 可一次拿到完整 JSON。
 
 ```bash
 curl -N http://127.0.0.1:8000/v1/chat/completions \
@@ -44,24 +57,24 @@ for chunk in stream:
 HTTP /v1/chat/completions
     → Completion.parse     校验参数、套聊天模板、分词
     → AsyncEngine.request  进入同一个 LLMEngine 的等待队列
-    → LLMEngine.step       Scheduler → ModelRunner → Qwen3
+    → LLMEngine.step       Scheduler → ModelRunner → Qwen3 / Qwen4
     → TokenEvent           按请求 ID 分发到各自的缓冲区
     → respond              增量解码，返回 SSE 或一次性 JSON
 ```
 
-按 [HTTP](../src/kazebox/serving/app.py) → [协议](../src/kazebox/serving/protocol.py) → [异步执行](../src/kazebox/serving/engine.py) → [批处理](batching.md) 阅读。网络收发在事件循环，加载和前向在同一个专用线程。调度器不是每个客户端一份；只在两步之间接纳或取消请求，不在一次 Metal 前向中间释放它正在读取的页。
+按 [HTTP](../src/kazebox/serving/app.py) → [协议](../src/kazebox/serving/protocol.py) → [异步执行](../src/kazebox/serving/engine.py) → [批处理](batching.md) 阅读。网络收发在事件循环，加载和前向在同一个专用线程。调度器由所有客户端共享；只在两步之间接纳或取消请求，不在一次前向中间释放它正在读取的页。
 
 | 接口 | 行为 |
 | --- | --- |
 | `GET /health`、`GET /v1/models` | 就绪状态、本地模型 ID |
 | `POST /v1/completions` | 一个原始字符串或一维 token ID 数组，返回 `choices[0].text` |
-| `POST /v1/chat/completions` | 文本消息，首条可为 system，之后 user / assistant，末条必须为 user。使用 Qwen3 非思考模板 |
+| `POST /v1/chat/completions` | 文本消息，首条可为 system，之后 user / assistant，末条必须为 user。按模型选择聊天模板 |
 | `POST /v1/requests/{id}/cancel` | KazeServe 扩展。使用流式响应头 `X-Request-Id` 或首个事件中的 ID；已结束返回 404 |
 | `GET /metrics` | Prometheus 文本格式。下面列出关键项 |
 
 - 支持 `max_tokens` 或 `max_completion_tokens`（默认 128）、`temperature`（默认 0）、`n=1`、`stream`，以及测试用 `ignore_eos`。不支持工具调用、图片、任意停止字符串或额外采样参数，未知字段返回 400。
 - [流式响应](https://developers.openai.com/api/reference/resources/chat)按 `data:` 事件返回，聊天内容在 `choices[0].delta.content`。结束原因是 `stop` 或 `length`。`include_usage=true` 时在 `[DONE]` 前发一个空 choices 的用量事件。一个文本片段不一定对应一个 token。
-- 默认最多 64 个在途请求（含排队），超过返回 429；每步最多 8 路、2048 个输入 token。调整 `--max-requests`、`--max-num-seqs`、`--max-num-batched-tokens`。单请求最坏长度放不下会被拒绝。
+- 默认最多 64 个在途请求（含排队），超过返回 429。用 `--max-requests`、`--max-num-seqs`、`--max-num-batched-tokens` 分别调整在途上限、并发槽位和单步 token 预算。单请求最坏长度放不下会被拒绝。
 - CLI 启用了 [aiohttp 断连取消](https://docs.aiohttp.org/en/stable/web_advanced.html)。也可主动取消；流已建立时通过 SSE 的 error 事件通知。慢客户端堆积 64 个待发事件后会被中断，不阻塞其他请求。取消释放该请求的引用，已发布的只读前缀可留在索引内。敏感场景可传 `--no-prefix-cache`。
 
 ## 五个任务

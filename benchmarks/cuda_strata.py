@@ -9,8 +9,8 @@ from pathlib import Path
 from statistics import median
 from time import perf_counter
 
-from benchmarks.common import cuda_prompts
-from benchmarks.local_tasks import TASKS
+from benchmarks.common import cuda_prompts, timing, token_digest
+from benchmarks.local_tasks import TASKS, unseen
 from kazebox import snapshot
 from kazebox.cli import encode
 
@@ -27,7 +27,7 @@ def server(args, n):
         "--vram-reserve-mib", "512", "--prefill", str(args.chunk),
         "--max-context", str(args.context), "--kv", "fp16", "--spec", "2",
         # Batch slots always check EOS. Use an unreachable ID to match ignore_eos.
-        "--eos-ids", "248044,248046" if args.tasks else "248320",
+        "--eos-ids", "248044,248046" if args.tasks or args.queued else "248320",
         "--prompt-cache", "0", "--conversation-cache-mib", "0",
         "--suffix-draft", "0", "--lookup-max-t", "0",
     ]
@@ -87,19 +87,34 @@ def check_tasks(child, tokenizer):
     )
 
 
-def trial(child, prompts, count):
+def trial(child, prompts, count, *, slots=None, queued=False):
+    # Each occupied slot belongs to one request until DONE, even when a
+    # short answer retires before the other prompts have been admitted.
     n = len(prompts)
-    times = [[] for _ in prompts]
-    commands = []
-    for i, prompt in enumerate(prompts):
-        cmd = f"BGEN {i}" if n > 1 else "GEN"
-        commands.append(f"{cmd} {count} {','.join(map(str, prompt))}\n")
+    width = min(n, slots or n)
+    times, outputs = [[] for _ in prompts], [[] for _ in prompts]
+    owners = {slot: slot for slot in range(width)}
+    waiting = iter(range(width, n))
+    rows = [",".join(map(str, prompt)) for prompt in prompts]
+
+    def submit(slot):
+        cmd = f"BGEN {slot}" if width > 1 else "GEN"
+        child.stdin.write(f"{cmd} {count} {rows[owners[slot]]}\n")
+
+    def retire(slot):
+        del owners[slot]
+        request = next(waiting, None)
+        if request is not None:
+            owners[slot] = request
+            submit(slot)
+            child.stdin.flush()
+
     start = perf_counter()
-    child.stdin.writelines(commands)
+    for slot in owners:
+        submit(slot)
     child.stdin.flush()
-    # First token of BGEN comes through GEN's T/DONE, then BADM identifies the slot.
+    # BGEN reports its first token as T/DONE before BADM identifies the slot.
     first = []
-    done = set()
     for line in child.stdout:
         fields = line.split()
         if not fields:
@@ -108,33 +123,44 @@ def trial(child, prompts, count):
         if kind == "ERR" or (kind in ("RESUME", "REUSED") and int(fields[1])):
             raise RuntimeError(line)
         if kind == "T":
-            (first if n > 1 else times[0]).append(perf_counter())
+            first.append((int(fields[1]), perf_counter()))
         elif kind == "DONE":
             if int(fields[8]) or int(fields[7]):
                 raise RuntimeError(f"Unexpected prefix or draft: {line}")
-            if n == 1:
-                break
-        elif kind == "BADM":
+            if width == 1:
+                outputs[owners[0]] = [token for token, _ in first]
+                times[owners[0]] = [stamp for _, stamp in first]
+                first = []
+                retire(0)
+        elif kind in ("BADM", "BT", "BDONE"):
             slot = int(fields[1])
-            if len(first) > 1 or times[slot]:
-                raise RuntimeError(f"Unexpected batch admission: {line}")
-            times[slot], first = first, []
-        elif kind == "BT":
-            times[int(fields[1])].append(perf_counter())
-        elif kind == "BDONE":
-            if "nonfinite" in fields or "drafts=" in line:
-                raise RuntimeError(line)
-            done.add(int(fields[1]))
-            if len(done) == n:
-                break
-    if any(len(t) != count for t in times):
-        raise RuntimeError(f"Expected {count} tokens per request, got {[len(t) for t in times]}")
-    return {
-        "ttft_ms": median(t[0] - start for t in times) * 1000,
-        "last_ttft_ms": max(t[0] - start for t in times) * 1000,
-        "decode_per_request": median((count - 1) / (t[-1] - t[0]) for t in times),
-        "total_tps": n * count / (max(t[-1] for t in times) - start),
-    }
+            if slot not in owners:
+                raise RuntimeError(f"Unexpected batch slot: {line}")
+            request = owners[slot]
+            if kind == "BADM":
+                if len(first) > 1 or times[request]:
+                    raise RuntimeError(f"Unexpected batch admission: {line}")
+                if first:
+                    token, stamp = first.pop()
+                    outputs[request].append(token)
+                    times[request].append(stamp)
+                if fields[2] == "0":
+                    retire(slot)
+            elif kind == "BT":
+                times[request].append(perf_counter())
+                outputs[request].append(int(fields[2]))
+            else:
+                if fields[3] not in ("length", "stop") or "drafts=" in line:
+                    raise RuntimeError(line)
+                retire(slot)
+        if not owners:
+            break
+    else:
+        raise RuntimeError("Strata closed before all requests finished")
+    if any(not t for t in times):
+        raise RuntimeError("Strata returned an empty answer")
+    end = max(t[-1] for t in times)
+    return timing(start, end, times, None if queued else count), outputs
 
 
 def run(args):
@@ -150,16 +176,35 @@ def run(args):
         with server(args, 1) as child:
             check_tasks(child, tokenizer)
         return
+    if args.unseen or args.queued:
+        n = args.batch[0]
+        with server(args, n) as child:
+
+            def run_burst(rows, _):
+                return trial(child, rows, args.output, slots=n, queued=args.queued)
+
+            stats = unseen(tokenizer, run_burst, n, args.output, queued=args.queued)
+            print(json.dumps({"engine": "Strata-Compact", **stats}), flush=True)
+        return
     for n in args.batch:
         with server(args, n) as child:
             for length in args.length:
                 prompts = cuda_prompts(tokenizer, n, length, args.mixed_code)
-                trial(child, prompts, args.output)
-                runs = [trial(child, prompts, args.output) for _ in range(args.repeat)]
+                _, expected = trial(child, prompts, args.output)
+                runs = []
+                divergence = []
+                for i in range(args.repeat):
+                    stats, outputs = trial(child, prompts, args.output)
+                    if outputs != expected:
+                        divergence.append(i)
+                    runs.append(stats)
                 print(
                     json.dumps(
                         {
                             "engine": "Strata-Compact",
+                            "input_hash": token_digest(prompts),
+                            "output_hash": token_digest(expected),
+                            "divergence": divergence,
                             "input": [len(row) for row in prompts] if args.mixed_code else length,
                             "batch": n,
                             "output": args.output,
@@ -182,10 +227,15 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=int, default=200)
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--tasks", action="store_true", help="Run 18 single-request chat checks")
+    chat = parser.add_mutually_exclusive_group()
+    chat.add_argument("--queued", action="store_true", help="Queue 16 questions and stop at EOS")
+    chat.add_argument("--unseen", action="store_true", help="16 held-out local chat questions")
     parser.add_argument(
         "--mixed-code", action="store_true", help="Different source files, variable lengths"
     )
     args = parser.parse_args()
+    if (args.unseen or args.queued) and (len(args.batch) != 1 or args.tasks or args.mixed_code):
+        parser.error("Chat needs one batch size and no other workload")
     if args.output < 2 or args.repeat < 1 or min(args.batch) < 1:
         parser.error("Need at least two generated tokens, one request and one timed run")
     run(args)
