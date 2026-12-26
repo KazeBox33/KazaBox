@@ -17,6 +17,10 @@ class StepPlan:
     def num_tokens(self):
         return len(self.decode) + sum(count for _, count in self.prefill)
 
+    def jobs(self):
+        """Execution order: one token per decode, then prefill chunks (possibly zero on a hit)."""
+        return [(r, 1) for r in self.decode] + self.prefill
+
 
 def blocks(tokens):
     return (tokens + PAGE_SIZE - 1) // PAGE_SIZE
@@ -67,71 +71,76 @@ class Scheduler:
         self.waiting.appendleft(victim)
         self.preemptions += 1
 
+    def _prefill_chunk(self, request, slot, remaining, budget):
+        # Fixed shapes must not depend on the number of concurrent decodes.
+        count = min(remaining, self.fixed_prefill or budget)
+        if getattr(self.blocks, "replay", False):
+            # After the original prompt, replay emitted tokens one at a time.
+            count = min(count, max(1, request.prompt_length - request.offset))
+
+        # Only pause a cold prefill if the next slot can reuse it. A candidate
+        # being admitted is still waiting[0] until its reservation succeeds.
+        boundary = 0
+        if getattr(self.blocks, "coalesce_prefix", False) and slot + 1 < self.max_num_seqs:
+            follower = 1 if slot == len(self.running) else 0
+            if slot + 1 >= len(self.running) and follower < len(self.waiting):
+                boundary = shared_boundary(request, self.waiting[follower])
+                if boundary:
+                    count = min(count, boundary - request.offset)
+        return count, bool(boundary and request.offset + count == boundary)
+
     def schedule(self) -> StepPlan:
         plan = StepPlan()
         budget = self.budget
-        reserved = 0  # Blocks are physically allocated later, during forward().
-        i = 0
-        # Only the tail can be part-way through a prompt. Earlier rows are decoding.
-        while budget and i < self.max_num_seqs:
-            new = i == len(self.running)
-            if new:
+        reserved = 0  # Physical allocation happens during forward().
+        slot = 0
+        while budget and slot < self.max_num_seqs:
+            admitting = slot == len(self.running)
+            if admitting:
                 if not self.waiting:
                     break
                 request = self.waiting[0]
                 self.blocks.reuse(request)
             else:
-                request = self.running[i]
+                request = self.running[slot]
 
-            remaining = len(request.tokens) - request.offset
-            # Shape-sensitive projections must see the same prompt chunks even
-            # when other rows decode. Defer a chunk that doesn't fit this step.
-            count = min(remaining, self.fixed_prefill or budget)
-            # A cache hit can only be visible after this forward publishes its state.
-            # Keep FIFO order; never stall decode or replay a preempted output twice.
-            boundary = 0
-            if (
-                getattr(self.blocks, "coalesce_prefix", False)
-                and i + 1 < self.max_num_seqs
-                and i + 1 >= len(self.running)
-                and len(self.waiting) > int(new)
-            ):
-                boundary = shared_boundary(request, self.waiting[int(new)])
-                if boundary:
-                    count = min(count, boundary - request.offset)
-            if getattr(self.blocks, "replay", False):
-                # A preempted request must replay the exact prompt tail, then
-                # already-emitted tokens one at a time with decode reductions.
-                count = min(count, max(1, request.prompt_length - request.offset))
-            if count > budget:
-                if new:
-                    request.reset_cache()
-                break
-            extra = blocks(request.offset + count) - blocks(request.offset)
+            offset = request.offset
+            remaining = len(request.tokens) - offset
+            decode = remaining == 1 and request.is_prefill_done
+            if decode:
+                count, pause_for_prefix = 1, False
+            else:
+                count, pause_for_prefix = self._prefill_chunk(request, slot, remaining, budget)
+                if count > budget:
+                    if admitting:
+                        request.reset_cache()
+                    break
+
+            extra = blocks(offset + count) - blocks(offset)
             if not self.blocks.reserve(reserved + extra):
-                if new:
+                if admitting:
                     request.reset_cache()
                     break
                 self.preempt()
-                if i == len(self.running):
-                    break
-                continue
+                if slot == len(self.running):
+                    break  # The current request was the victim.
+                continue  # Retry this slot after freeing the tail.
 
-            if new:
-                self.blocks.hits += request.offset
+            if admitting:
+                self.blocks.hits += offset
                 self.running.append(self.waiting.popleft())
-            if remaining == 1 and request.is_prefill_done:
+            if decode:
                 plan.decode.append(request)
             else:
                 plan.prefill.append((request, count))
             reserved += extra
             budget -= count
-            i += 1
-            if boundary and request.offset + count == boundary:
+            slot += 1
+            if pause_for_prefix:
                 self.shared_prefix_steps += 1
                 break
             if count < remaining:
-                break
+                break  # Only the last row may have an unfinished prompt.
         return plan
 
     def finish(self, request):

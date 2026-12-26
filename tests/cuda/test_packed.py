@@ -5,9 +5,23 @@ from types import SimpleNamespace
 import pytest
 
 torch = pytest.importorskip("torch")
-from kazebox.cuda.cache import PackedBatch  # noqa: E402
+from kazebox.cuda.cache import CudaBudget, PackedBatch, Pool  # noqa: E402
 from kazebox.cuda.runtime import Runner  # noqa: E402
+from kazebox.models.qwen4.config import Shape  # noqa: E402
 from kazebox.scheduler import StepPlan  # noqa: E402
+
+
+@pytest.mark.parametrize("context", [2051, 2052, 16384])
+def test_budget_matches_pool_and_two_prefix_snapshots(context, monkeypatch):
+    # Meta tensors retain the real allocation shapes without requiring a CUDA device.
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *a, device, **kw: empty(*a, device="meta", **kw))
+    shape = Shape(limit=context)
+    budget = CudaBudget(48, 4, 2, context, shape)
+    pool = Pool(budget)
+    assert pool.indexed == (context >= 2052)
+    recurrent = sum(t[:, 0].numel() * t.element_size() for t in pool.recurrent)
+    assert budget.kv_bytes == pool.nbytes + 2 * (recurrent + shape.vocab * 2)
 
 
 def test_packed_positions_and_histories(monkeypatch):

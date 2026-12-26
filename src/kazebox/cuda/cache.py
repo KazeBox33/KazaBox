@@ -5,14 +5,15 @@ from weakref import finalize
 
 import torch
 
+from kazebox.capacity import SessionBudget
 from kazebox.models.qwen3_config import Shape as Qwen3Shape
 from kazebox.models.qwen4.config import Shape as Qwen4Shape
-from kazebox.models.qwen4.runtime import HybridBudget
+from kazebox.models.qwen4.config import recurrent_bytes
 from kazebox.scheduler import PAGE_SIZE, blocks
 
 
 @dataclass(frozen=True)
-class CudaBudget(HybridBudget):
+class CudaBudget(SessionBudget):
     """Physical pages plus the largest live set of recurrent states and snapshots."""
 
     shape: Qwen3Shape | Qwen4Shape
@@ -38,12 +39,9 @@ class CudaBudget(HybridBudget):
     @property
     def kv_bytes(self):
         per_token = self.kv_shape[0] * (2 * self.shape.kv_heads * self.shape.dim) * 2
-        recurrent = 0
-        if self.hybrid:
-            recurrent = 30 * (32 * 128 * 128 * 4 + 3 * 8192 * 2) + 9 * 8192 * 2
+        recurrent = recurrent_bytes(indexed=self.indexed) if self.hybrid else 0
         if self.indexed:
             per_token += 10 * 128 * 2 // 4  # one summary for four tokens
-            recurrent += 10 * 3 * 128 * 2  # incomplete quartets are private
         return (
             self.pages * PAGE_SIZE * per_token
             + (self.sequences + self.prefix_slots) * recurrent

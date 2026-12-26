@@ -8,6 +8,7 @@ from time import perf_counter
 from tokenizers.decoders import DecodeStream
 
 from kazebox import snapshot
+from kazebox.loading import ModelSpec
 from kazebox.prompts import chat_prompt
 
 
@@ -19,28 +20,31 @@ def encode(tokenizer, prompt, *, raw=False, model_id="Qwen3-4B"):
     return tokenizer.encode(prompt, add_special_tokens=False).ids
 
 
-def load_llm(directory, args):
-    from kazebox import LLM
-
-    return LLM(
-        directory,
-        backend=args.backend,
-        projections=getattr(args, "projections", None),
+def model_options(args):
+    return dict(
+        projections=args.projections,
         expert_cache_mib=args.expert_cache_mib,
         expert_host_mib=args.expert_host_mib,
         warm_experts=args.warm_experts,
         expert_prefetch=args.expert_prefetch,
         expert_overlap=args.expert_overlap,
         max_context=args.max_context,
-        max_num_seqs=getattr(args, "max_num_seqs", 1),
-        max_num_batched_tokens=getattr(
-            args, "max_num_batched_tokens", getattr(args, "chunk_size", None)
-        ),
-        max_blocks=getattr(args, "max_blocks", None),
-        enable_prefix_caching=not getattr(args, "no_prefix_cache", True),
-        enable_async_decode=not getattr(args, "no_async_decode", False),
-        cuda_graphs=not args.no_cuda_graph,
-        warm_ple=not args.cold_ple,
+        cuda_graphs=args.cuda_graphs,
+        warm_ple=args.warm_ple,
+    )
+
+
+def load_llm(spec, args):
+    from kazebox import LLM
+
+    return LLM(
+        spec,
+        **model_options(args),
+        max_num_seqs=args.max_num_seqs,
+        max_num_batched_tokens=args.max_num_batched_tokens,
+        max_blocks=args.max_blocks,
+        enable_prefix_caching=args.enable_prefix_caching,
+        enable_async_decode=args.enable_async_decode,
     )
 
 
@@ -66,15 +70,14 @@ def report_tier(model):
         )
 
 
-def run_cuda(directory, args, ids):
-    import torch
-
+def run_cuda(spec, args, prompt):
     from kazebox import SamplingParams
 
     if args.prefix_cache:
         raise ValueError("CUDA supports in-memory prefixes, not MLX prefix files")
     decoder = DecodeStream(skip_special_tokens=True)
-    with load_llm(directory, args) as llm:
+    with load_llm(spec, args) as llm:
+        ids = encode(llm.tokenizer, prompt, raw=args.raw, model_id=llm.model_id)
         start = perf_counter()
         llm.engine.add_request(ids, SamplingParams(max_tokens=args.max_tokens))
         times = []
@@ -84,6 +87,8 @@ def run_cuda(directory, args, ids):
                 print(decoder.step(llm.tokenizer, event.token_id) or "", end="", flush=True)
         print(flush=True)
         if args.stats:
+            import torch
+
             decode = (len(times) - 1) / (times[-1] - times[0]) if len(times) > 1 else 0
             print(
                 f"cuda: input={len(ids)}, generated={len(times)}, TTFT={(times[0] - start) * 1000:.1f} ms, "
@@ -94,10 +99,10 @@ def run_cuda(directory, args, ids):
             report_tier(llm.engine.model)
 
 
-def run_batch(directory, args):
+def run_batch(spec, args):
     from kazebox import SamplingParams
 
-    with load_llm(directory, args) as llm:
+    with load_llm(spec, args) as llm:
         prompts = [
             encode(llm.tokenizer, p, raw=args.raw, model_id=llm.model_id) for p in args.prompts
         ]
@@ -109,7 +114,7 @@ def run_batch(directory, args):
         if args.stats:
             count = sum(len(out.token_ids) for out in outputs)
             print(
-                f"{args.backend}: requests={len(outputs)}, generated={count}, "
+                f"{spec.backend}: requests={len(outputs)}, generated={count}, "
                 f"total={count / elapsed:.2f} tok/s, prefix_hits={llm.engine.blocks.hits}, "
                 f"shared_prefix_steps={llm.engine.scheduler.shared_prefix_steps}, "
                 f"preemptions={llm.engine.scheduler.preemptions}, "
@@ -120,7 +125,7 @@ def run_batch(directory, args):
             report_tier(llm.engine.model)
 
 
-def serve(directory, args):
+def serve(spec, args):
     from aiohttp import web
 
     from kazebox.serving.app import create_app
@@ -128,15 +133,22 @@ def serve(directory, args):
     if not 1 <= args.port <= 65535:
         raise ValueError("Use a port between 1 and 65535")
     app = create_app(
-        lambda: load_llm(directory, args), model=args.model_id, max_requests=args.max_requests
+        lambda: load_llm(spec, args), model=spec.model_id, max_requests=args.max_requests
     )
     web.run_app(app, host=args.host, port=args.port, handler_cancellation=True, access_log=None)
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="command", required=True)
     run = actions.add_parser("run", help="Stream a greedy response")
+    run.set_defaults(
+        max_num_seqs=1,
+        max_blocks=None,
+        enable_prefix_caching=False,
+        enable_async_decode=True,
+        projections="off",
+    )
     source = run.add_mutually_exclusive_group(required=True)
     source.add_argument("prompt", nargs="?", help="Text for one user turn")
     source.add_argument("--prompt-file", type=Path, help="Read the prompt from a UTF-8 file")
@@ -167,6 +179,8 @@ def main():
     )
     run.add_argument(
         "--chunk-size",
+        dest="max_num_batched_tokens",
+        metavar="CHUNK_SIZE",
         type=int,
         help="Prompt tokens per forward (CUDA: 1024, Mac Qwen3: 2048, Mac Qwen4: 128)",
     )
@@ -187,19 +201,30 @@ def main():
         sub.add_argument(
             "--max-blocks", type=int, help="Logical KV blocks of 128 tokens (default: auto)"
         )
-        sub.add_argument("--no-prefix-cache", action="store_true")
+        sub.add_argument("--no-prefix-cache", dest="enable_prefix_caching", action="store_false")
         sub.add_argument("--projections", choices=["off", "decode", "all"])
         sub.add_argument(
-            "--no-async-decode", action="store_true", help="Do not prepare a token ahead"
+            "--no-async-decode",
+            dest="enable_async_decode",
+            action="store_false",
+            help="Do not prepare a token ahead",
         )
     for sub in (run, batch):
         sub.add_argument("--max-tokens", type=int, default=128)
         sub.add_argument("--raw", action="store_true", help="Do not apply the chat template")
         sub.add_argument("--stats", action="store_true", help="Print generation metrics to stderr")
     for sub in (run, batch, server):
-        sub.add_argument("--no-cuda-graph", action="store_true", help="Use eager CUDA decode")
         sub.add_argument(
-            "--cold-ple", action="store_true", help="Skip warming the CUDA host phrase table"
+            "--no-cuda-graph",
+            dest="cuda_graphs",
+            action="store_false",
+            help="Use eager CUDA decode",
+        )
+        sub.add_argument(
+            "--cold-ple",
+            dest="warm_ple",
+            action="store_false",
+            help="Skip warming the CUDA host phrase table",
         )
         sub.add_argument(
             "--max-context",
@@ -241,178 +266,150 @@ def main():
             type=Path,
             help="Qwen3-4B, Qwen4-35B-A3B, Qwen4-35B-A3B-4bit, Qwen/Qwen4-35B-A3B (BF16) or local directory",
         )
+    return parser
+
+
+def configure(spec, args):
+    if spec.backend == "cuda":
+        return
+    if not args.cuda_graphs or not args.warm_ple:
+        raise ValueError("--no-cuda-graph and --cold-ple require --backend cuda")
+    if spec.backend == "mlx-native" and args.enable_prefix_caching:
+        raise ValueError("Scheduled mlx-native requests require --no-prefix-cache")
+    if spec.model_id == snapshot.QWEN4 and (
+        args.expert_cache_mib is not None
+        or (args.command == "run" and args.mtp_dir is not None)
+        or spec.variant == snapshot.QWEN4_W4
+        or (args.max_context or 0) > 4096
+    ):
+        import mlx.core as mx
+
+        # Keep scratch allocations out of MLX's idle cache on a 24 GiB Mac.
+        mx.set_cache_limit(256 << 20)
+        mx.set_memory_limit(min(mx.get_memory_limit(), 17 << 30))
+
+
+def validate_qwen4(ids, args):
+    from kazebox.models.qwen4 import Qwen4
+    from kazebox.models.qwen4.weights import Shape
+
+    chunk_size = args.max_num_batched_tokens
+    if chunk_size is not None and not 1 <= chunk_size <= 256:
+        raise ValueError("Qwen4 chunk size must be in 1..256")
+    context = Shape.limit if args.max_context is None else args.max_context
+    if not 1 <= context <= Qwen4.max_context:
+        raise ValueError(f"Qwen4 max_context must be in 1..{Qwen4.max_context}")
+    if not ids or args.max_tokens <= 0 or len(ids) + args.max_tokens > context:
+        raise ValueError(
+            f"Need nonempty input and positive output within {context} tokens "
+            f"(input={len(ids)}, reserved={args.max_tokens})"
+        )
+
+
+def run_single(spec, args):
+    if args.lookup_window and spec.backend != "mlx-native":
+        raise ValueError("Suffix verification requires Qwen4 with mlx-native")
+    if args.mtp_depth is not None and args.mtp_dir is None:
+        raise ValueError("--mtp-depth requires --mtp-dir")
+    if args.mtp_dir is not None and (spec.backend != "mlx-native" or args.lookup_window):
+        raise ValueError("Native MTP requires mlx-native without suffix lookup")
+    if args.prefix_cache is not None and (
+        spec.model_id != snapshot.QWEN4 or args.prefix_cache.suffix != ".safetensors"
+    ):
+        raise ValueError("Use --prefix-cache FILE.safetensors with Qwen4")
+    prompt = args.prompt_file.read_text(encoding="utf-8") if args.prompt_file else args.prompt
+    if not prompt.strip():
+        raise ValueError("Prompt must contain text")
+    if spec.backend == "cuda":
+        return run_cuda(spec, args, prompt)
+    return run_mlx(spec, args, prompt)
+
+
+def run_mlx(spec, args, prompt):
+    from kazebox.engine import generate
+
+    tokenizer = snapshot.tokenizer(spec.directory)
+    ids = encode(tokenizer, prompt, raw=args.raw, model_id=spec.model_id)
+    if spec.model_id == snapshot.QWEN4:
+        validate_qwen4(ids, args)
+    head = None
+    if args.mtp_dir is not None:
+        from kazebox.models.qwen4.mtp import MTP
+
+        head = MTP(args.mtp_dir)
+    model = spec.load(**model_options(args))
+    decoder = DecodeStream(skip_special_tokens=True)
+
+    def emit(token):
+        text = decoder.step(tokenizer, token)
+        if text:
+            print(text, end="", flush=True)
+
+    try:
+        if head is not None:
+            head.prepare(model)
+        result = generate(
+            model,
+            ids,
+            args.max_tokens,
+            chunk_size=args.max_num_batched_tokens,
+            on_token=emit,
+            lookup_window=args.lookup_window,
+            prefix_cache=args.prefix_cache,
+            mtp=head,
+            mtp_depth=args.mtp_depth or 0,
+        )
+    finally:
+        if spec.model_id == snapshot.QWEN4:
+            model.close()
+    print(flush=True)
+    if args.stats:
+        report_mlx(spec.backend, result, len(ids), head)
+        report_tier(model)
+
+
+def report_mlx(backend, result, input_length, mtp):
+    import mlx.core as mx
+
+    speed = f"{result.decode_tps:.2f} tok/s" if result.decode_tps else "n/a"
+    elapsed = result.ttft + sum(result.intervals)
+    print(
+        f"{backend}: input={input_length}, generated={len(result.tokens)}, "
+        f"stop={result.finish_reason}, TTFT={result.ttft * 1000:.1f} ms, decode={speed}, "
+        f"end_to_end={len(result.tokens) / elapsed:.2f} tok/s, "
+        f"peak_mlx={mx.get_peak_memory() / 2**30:.2f} GiB",
+        file=sys.stderr,
+    )
+    if result.prefix:
+        print(
+            f"prefix: {result.prefix['status']}, tokens={result.prefix['tokens']}",
+            file=sys.stderr,
+        )
+    if result.draft:
+        print(
+            f"{'mtp' if mtp else 'lookup'}: accepted={result.draft['accepted']}/{result.draft['offered']}, "
+            f"windows={result.draft['windows']}, skipped={result.draft.get('skipped', 0)}",
+            file=sys.stderr,
+        )
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     try:
-        cuda = getattr(args, "backend", None) == "cuda"
-        directory = snapshot.resolve(
-            snapshot.QWEN4_W4 if cuda and args.model is None else args.model
-        )
-        hybrid = snapshot.is_qwen4(directory)
-        args.model_id = snapshot.QWEN4 if hybrid else "Qwen3-4B"
         if args.command == "verify":
+            directory = snapshot.resolve(args.model)
             snapshot.verify(directory)
             repo, rev, _ = snapshot.checkpoint(directory)
             print(f"Verified {repo}@{rev}")
             return
-        default_q4 = "mlx-native" if args.command == "run" else "mlx-hybrid"
-        if not (hybrid or cuda) and args.max_context is not None:
-            raise ValueError("Configurable max_context requires Qwen4")
-        if not hybrid and (
-            args.expert_cache_mib is not None or args.expert_prefetch or args.expert_overlap
-        ):
-            raise ValueError("Expert streaming requires Qwen4")
-        args.backend = args.backend or (default_q4 if hybrid else "metal")
-        if getattr(args, "lookup_window", 0) and args.backend != "mlx-native":
-            raise ValueError("Suffix verification requires Qwen4 with mlx-native")
-        if (args.expert_host_mib or args.warm_experts) and not (
-            cuda and snapshot.is_official(directory)
-        ):
-            raise ValueError(
-                "--expert-host-mib and --warm-experts are for official Qwen4 BF16 on CUDA"
-            )
-        if snapshot.is_official(directory) and not cuda:
-            raise ValueError("Official Qwen4 BF16 requires --backend cuda")
-        if cuda and hybrid and not (snapshot.is_w4(directory) or snapshot.is_official(directory)):
-            raise ValueError("CUDA requires Qwen4-35B-A3B-4bit or official BF16")
-        if not cuda and (args.no_cuda_graph or args.cold_ple):
-            raise ValueError("--no-cuda-graph and --cold-ple require --backend cuda")
-        if not cuda and hybrid != (args.backend in ("mlx-hybrid", "mlx-native", "mlx-replay")):
-            raise ValueError(
-                "Choose a matching backend: Qwen4 uses mlx-hybrid, mlx-replay or mlx-native"
-            )
-        if args.command == "run" and args.mtp_depth is not None and args.mtp_dir is None:
-            raise ValueError("--mtp-depth requires --mtp-dir")
-        if getattr(args, "mtp_dir", None) is not None and (
-            args.backend != "mlx-native" or args.lookup_window
-        ):
-            raise ValueError("Native MTP requires mlx-native without suffix lookup")
-        if (
-            hybrid
-            and not cuda
-            and (
-                args.expert_cache_mib is not None
-                or getattr(args, "mtp_dir", None) is not None
-                or snapshot.is_w4(directory)
-                or (args.max_context or 0) > 4096
-            )
-        ):
-            import mlx.core as mx
-
-            # Keep scratch allocations out of MLX's idle cache on a 24 GiB Mac.
-            mx.set_cache_limit(256 << 20)
-            mx.set_memory_limit(min(mx.get_memory_limit(), 17 << 30))
-        if hybrid and getattr(args, "projections", None) not in (None, "off"):
-            raise ValueError("Qwen3 projection fusion is unavailable on Qwen4")
-        if args.backend == "mlx-native" and args.command != "run" and not args.no_prefix_cache:
-            raise ValueError("Scheduled mlx-native requests require --no-prefix-cache")
+        spec = ModelSpec.resolve(args.model, args.backend, single=args.command == "run")
+        configure(spec, args)
         if args.command == "batch":
-            return run_batch(directory, args)
+            return run_batch(spec, args)
         if args.command == "serve":
-            return serve(directory, args)
-        if args.prefix_cache is not None and (
-            not hybrid or args.prefix_cache.suffix != ".safetensors"
-        ):
-            raise ValueError("Use --prefix-cache FILE.safetensors with Qwen4")
-        prompt = args.prompt
-        if args.prompt_file is not None:
-            try:
-                prompt = args.prompt_file.read_text(encoding="utf-8")
-            except OSError as error:
-                parser.error(str(error))
-        tokenizer = snapshot.tokenizer(directory)
-        ids = encode(tokenizer, prompt, raw=args.raw, model_id=args.model_id)
-        if cuda:
-            return run_cuda(directory, args, ids)
-        from kazebox.engine import generate
-
-        head = None
-        if hybrid:
-            from kazebox.models.qwen4 import Qwen4
-            from kazebox.models.qwen4.weights import Shape
-
-            if args.chunk_size is not None and not 1 <= args.chunk_size <= 256:
-                raise ValueError("Qwen4 chunk size must be in 1..256")
-            context = Shape.limit if args.max_context is None else args.max_context
-            if not 1 <= context <= Qwen4.max_context:
-                raise ValueError(f"Qwen4 max_context must be in 1..{Qwen4.max_context}")
-            if not ids or args.max_tokens <= 0 or len(ids) + args.max_tokens > context:
-                raise ValueError(
-                    f"Need nonempty input and positive output within {context} tokens "
-                    f"(input={len(ids)}, reserved={args.max_tokens})"
-                )
-            if args.mtp_dir is not None:
-                from kazebox.models.qwen4.mtp import MTP
-
-                head = MTP(args.mtp_dir)
-            model = Qwen4.load(
-                directory,
-                stable=args.backend == "mlx-hybrid",
-                expert_cache_mib=args.expert_cache_mib,
-                expert_prefetch=args.expert_prefetch,
-                expert_overlap=args.expert_overlap,
-                max_context=args.max_context,
-            )
-        else:
-            from kazebox.models.qwen3 import Qwen3
-
-            if args.backend == "mlx":
-                from kazebox.backends.mlx import MLXOps
-
-                ops = MLXOps()
-            else:
-                from kazebox.backends.metal import MetalOps
-
-                ops = MetalOps(mode=args.backend)
-            model = Qwen3.load(directory, ops)
-        decoder = DecodeStream(skip_special_tokens=True)
-
-        def emit(token):
-            text = decoder.step(tokenizer, token)
-            if text:
-                print(text, end="", flush=True)
-
-        try:
-            if head is not None:
-                head.prepare(model)
-            result = generate(
-                model,
-                ids,
-                args.max_tokens,
-                chunk_size=args.chunk_size,
-                on_token=emit,
-                lookup_window=args.lookup_window,
-                prefix_cache=args.prefix_cache,
-                mtp=head,
-                mtp_depth=args.mtp_depth or 0,
-            )
-        finally:
-            if hybrid:
-                model.close()
-        print(flush=True)
-        if args.stats:
-            import mlx.core as mx
-
-            speed = f"{result.decode_tps:.2f} tok/s" if result.decode_tps else "n/a"
-            elapsed = result.ttft + sum(result.intervals)
-            print(
-                f"{model.backend if hybrid else model.ops.name}: input={len(ids)}, generated={len(result.tokens)}, "
-                f"stop={result.finish_reason}, TTFT={result.ttft * 1000:.1f} ms, decode={speed}, "
-                f"end_to_end={len(result.tokens) / elapsed:.2f} tok/s, "
-                f"peak_mlx={mx.get_peak_memory() / 2**30:.2f} GiB",
-                file=sys.stderr,
-            )
-            report_tier(model)
-            if result.prefix:
-                print(
-                    f"prefix: {result.prefix['status']}, tokens={result.prefix['tokens']}",
-                    file=sys.stderr,
-                )
-            if result.draft:
-                print(
-                    f"{'mtp' if head else 'lookup'}: accepted={result.draft['accepted']}/{result.draft['offered']}, "
-                    f"windows={result.draft['windows']}, skipped={result.draft.get('skipped', 0)}",
-                    file=sys.stderr,
-                )
+            return serve(spec, args)
+        return run_single(spec, args)
     except (OSError, ValueError) as error:
         parser.error(str(error))
 

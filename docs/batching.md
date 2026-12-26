@@ -1,8 +1,33 @@
 # 从 Week 3 到多请求引擎
 
-先看两条路径的区别。它们共用一个 Qwen3、同一套权重和分页 KV，没有第二份 Transformer。
+## 先看引擎主线
 
-[Qwen4](qwen4.md) 只接入右侧的多请求引擎。它共用请求队列与 `StepPlan`，由 [HybridRunner](../src/kazebox/models/qwen4/runtime.py) 执行。块数用于限制历史长度，前缀复用依赖完整会话快照。下文的物理页、异长拼接与提前一步解码都属于 Qwen3 路径。
+第一次读，先打开 [LLMEngine.step](../src/kazebox/llm_engine.py)。它回答的是「本轮谁能拿到新 token」。先不用读模型层或 GPU 算子。
+
+```mermaid
+flowchart TD
+    A["add_request：请求入队"] --> B["Scheduler.schedule：先排 decode，再分配 prefill 预算"]
+    B --> C["StepPlan：每条请求本轮处理几个输入 token"]
+    C --> D["runner.run：按设备和模型执行"]
+    D --> E["blocks.publish：登记可复用前缀"]
+    E --> F{"这条请求有新 token 吗？"}
+    F -->|中间块，尚未生成| B
+    F -->|有| G["decode_done：追加 token，返回 TokenEvent"]
+    G -->|继续生成| B
+    G -->|结束| H["finish：释放会话"]
+```
+
+例如，一步预算为 4，A 在解码，B 的提示还剩 7 个 token。`plan.jobs()` 是 `[(A, 1), (B, 3)]`。A 返回新 token，B 只更新缓存，还剩 4 个输入。循环箭头表示**调用方再次调用 `step()`**，不是一次调用就跑完整段生成。
+
+再往前看初始化：[ModelSpec](../src/kazebox/loading.py) 选择权重与后端，模型的 `make_runtime()` 返回 **runner**（怎么计算）、**budget**（能容纳多少状态）、**blocks**（如何保留和复用状态）。调度器只排任务，不决定用哪种矩阵乘。
+
+| 路径 | 执行器 | 前缀缓存 |
+| --- | --- | --- |
+| Mac Qwen3 | [ModelRunner](../src/kazebox/model_runner.py) | [BlockManager](../src/kazebox/block_manager.py) 按整页复用 KV |
+| Mac Qwen4 | [HybridRunner](../src/kazebox/models/qwen4/runtime.py) | [SnapshotBlocks](../src/kazebox/block_manager.py) 同时保存 KV、递推矩阵和历史窗口 |
+| CUDA Qwen3 / Qwen4 | [Runner](../src/kazebox/cuda/runtime.py) | `CudaBlocks` 复用快照逻辑，完整命中且有 logits 时，处理 0 个新输入也能采样 |
+
+这条主线用于 Python `LLM`、`batch`、`serve` 和 CUDA `run`。Mac 的单请求 `run` 走 [generate](../src/kazebox/engine.py)。下面用 **Mac Qwen3** 对照 TinyLLM Week 3 的旧循环，两条路径共用模型与权重。
 
 | | Week 3 学习版 | 多请求引擎 |
 | --- | --- | --- |

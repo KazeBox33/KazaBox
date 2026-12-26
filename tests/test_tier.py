@@ -429,8 +429,7 @@ def test_prompt_file_uses_exact_budget_before_model_load(tmp_path, monkeypatch, 
     path = tmp_path / "sample.txt"
     path.write_text("中文 123\n", encoding="utf-8")
     monkeypatch.setattr(cli.snapshot, "resolve", lambda *_: tmp_path)
-    monkeypatch.setattr(cli.snapshot, "is_qwen4", lambda _: True)
-    monkeypatch.setattr(cli.snapshot, "is_w4", lambda _: False)
+    (tmp_path / "config.json").write_text('{"model_type": "qwen4_moe"}')
     tokenizer = SimpleNamespace(encode=lambda s, **_: SimpleNamespace(ids=list(s.encode())))
     monkeypatch.setattr(cli.snapshot, "tokenizer", lambda _: tokenizer)
     monkeypatch.setattr(Qwen4, "load", lambda *_args, **_kwargs: pytest.fail("loaded the model"))

@@ -111,6 +111,7 @@ uv run --locked kazebox serve --port 8000
 
 | 问题 | 实现 | 说明 |
 | --- | --- | --- |
+| 同一套引擎如何切换模型和设备？ | [模型选择](src/kazebox/loading.py) · [引擎初始化](src/kazebox/llm_engine.py) | [调用链与后端分工](docs/batching.md#先看引擎主线) |
 | 谁决定这一步处理哪些 token？ | [调度器](src/kazebox/scheduler.py) · [CUDA 执行器](src/kazebox/cuda/runtime.py) | [连续批处理](docs/batching.md) |
 | 不同请求怎样共用一份权重？ | [模型层](src/kazebox/cuda/blocks.py) · [会话与页表](src/kazebox/cuda/cache.py) · [专家分层](src/kazebox/cuda/tier.py) | [单卡推理](docs/cuda.md) |
 | Python 怎么调用 GPU 算子？ | [Metal 绑定](src/kazebox/extensions/bindings.cpp) · [CUDA 注册](src/kazebox/cuda/ops.py) · [CUDA 内核](src/kazebox/cuda/csrc/) | [原生算子](docs/tinyllm.md) |

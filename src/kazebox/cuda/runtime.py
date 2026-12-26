@@ -4,13 +4,13 @@ from itertools import groupby
 
 import torch
 
-from kazebox.models.qwen4.runtime import HybridBlocks
+from kazebox.block_manager import SnapshotBlocks
 from kazebox.scheduler import blocks
 
 from .cache import CudaBudget, Pool
 
 
-class CudaBlocks(HybridBlocks):
+class CudaBlocks(SnapshotBlocks):
     def __init__(self, budget, pool):
         super().__init__(budget)
         self.pool_bytes = pool.nbytes
@@ -50,6 +50,18 @@ def sample(logits, requests):
     return torch.stack(out).tolist()
 
 
+def _streamed_group(job):
+    # BF16 can pack unequal lengths and pay for each expert upload just once.
+    # An exact prefix hit needs no forward and must be sampled separately.
+    return job[1] != 0
+
+
+def _resident_group(job):
+    # Resident weights use rectangular batches. Keep cache-only tails separate.
+    request, count = job
+    return count, request.is_prefill_done, request.offset + count < len(request.tokens)
+
+
 class Runner:
     pending = None
     async_decode = False
@@ -58,19 +70,10 @@ class Runner:
     def __init__(self, model):
         self.model = model
         self.shared_batches = 0
+        self.group_key = _streamed_group if getattr(model, "streamed", False) else _resident_group
 
     def run(self, plan):
-        items = [(r, 1) for r in plan.decode] + plan.prefill
-
-        def shape(item):
-            request, count = item
-            # Streamed BF16 pays for moving each expert once per group. Include
-            # the unfinished prefill tail, but keep exact prefix hits separate.
-            if getattr(self.model, "streamed", False):
-                return bool(count)
-            return count, request.is_prefill_done, request.offset + count < len(request.tokens)
-
-        for _, group in groupby(items, shape):
+        for _, group in groupby(plan.jobs(), self.group_key):
             requests, counts = zip(*group, strict=True)
             self.shared_batches += len(requests) > 1 and not requests[0].is_prefill_done
             yield from self.step(requests, counts)

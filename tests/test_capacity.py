@@ -37,7 +37,7 @@ def test_auto_budget_releases_probe_and_rejects_live_session(mini):
 
 def test_manual_non_power_of_two_bounds_real_storage(mini, monkeypatch):
     model = Qwen3(mini.weights, MetalOps())
-    monkeypatch.setattr("kazebox.llm_engine.profile_budget", lambda *_: pytest.fail("warmup"))
+    monkeypatch.setattr("kazebox.capacity.profile_budget", lambda *_: pytest.fail("warmup"))
     with LLMEngine(model, max_blocks=3) as engine:
         for i in range(3):
             engine.add_request([i], SamplingParams(1))

@@ -1,8 +1,9 @@
-"""Manage a budget of logical KV blocks, each backed by one page per layer."""
+"""Prefix reuse: share individual KV pages or restore an entire session snapshot."""
 
 from collections import OrderedDict
+from weakref import WeakSet
 
-from kazebox.cache import PAGE_SIZE
+from kazebox.scheduler import PAGE_SIZE, blocks
 
 
 class PrefixBlock:
@@ -113,3 +114,71 @@ class BlockManager:
     def clear(self):
         for key in list(self.prefixes):
             self._evict(key)
+
+
+class SnapshotBlocks:
+    """Shared by CUDA and MLX hybrid models. A prefix includes all causal state."""
+
+    def __init__(self, budget, *, fixed_prefill=None, replay=False):
+        self.max_blocks = budget.max_blocks
+        self.fixed_prefill = fixed_prefill
+        self.replay = replay
+        self.prefix_slots = budget.prefix_slots
+        self.prefix_limit = budget.prefix_limit
+        self.prefixes = OrderedDict()
+        self.live = WeakSet()
+        self.hits = 0
+
+    @property
+    def used(self):
+        return sum(blocks(state.length) for state in self.live)
+
+    @property
+    def allocated_bytes(self):
+        snapshots = {id(s.current): s.current for s in self.live if s.current is not None}
+        snapshots.update({id(s): s for s in self.prefixes.values()})
+        return sum(snapshot.nbytes for snapshot in snapshots.values())
+
+    def reserve(self, count):
+        if self.fixed_prefill and not self.replay:
+            # reuse() has registered the candidate already. Reserve the full
+            # history up front to avoid replaying it with different chunk sizes.
+            # The last sampled token does not enter the cache.
+            return (
+                sum(blocks(s.capacity - 1) for s in self.live if s.current is not None)
+                <= self.max_blocks
+            )
+        return self.used + count <= self.max_blocks
+
+    def reuse(self, request):
+        state = request.kv_cache
+        self.live.add(state)
+        for key in sorted(self.prefixes, key=len, reverse=True):
+            if self.replay and len(key) > request.prompt_length:
+                continue
+            # One token must remain for logits, even for an exact repeated prompt.
+            if len(key) < len(request.tokens) and tuple(request.tokens[: len(key)]) == key:
+                state.restore(self.prefixes[key])
+                self.prefixes.move_to_end(key)
+                break
+
+    def publish(self, request, count):
+        end = request.offset
+        if not self.prefix_slots or not PAGE_SIZE <= end <= min(
+            request.prompt_length, self.prefix_limit
+        ):
+            return
+        if (end - count) // PAGE_SIZE == end // PAGE_SIZE and end != request.prompt_length:
+            return
+        # A partial final prompt is not a canonical chunk of a longer prompt.
+        if self.replay and end % self.fixed_prefill:
+            return
+        key = tuple(request.tokens[:end])
+        self.prefixes[key] = request.kv_cache.snapshot()
+        self.prefixes.move_to_end(key)
+        while len(self.prefixes) > self.prefix_slots:
+            self.prefixes.popitem(last=False)
+
+    def clear(self):
+        self.prefixes.clear()
+        self.live.clear()

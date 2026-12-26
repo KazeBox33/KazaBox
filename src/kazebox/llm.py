@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from kazebox import snapshot
 from kazebox.llm_engine import DEFAULT_PARAMS, LLMEngine, SamplingParams
+from kazebox.loading import ModelSpec
 
 
 @dataclass(frozen=True)
@@ -30,93 +31,22 @@ class LLM:
         warm_ple=True,
         **limits,
     ):
-        directory = snapshot.resolve(
-            snapshot.QWEN4_W4 if backend == "cuda" and model is None else model
+        spec = ModelSpec.resolve(model, backend)
+        if spec.backend == "mlx-native" and limits.get("enable_prefix_caching", True):
+            raise ValueError("mlx-native requires enable_prefix_caching=False")
+        self.tokenizer = snapshot.tokenizer(spec.directory)
+        network = spec.load(
+            projections=projections,
+            expert_cache_mib=expert_cache_mib,
+            expert_host_mib=expert_host_mib,
+            warm_experts=warm_experts,
+            expert_prefetch=expert_prefetch,
+            expert_overlap=expert_overlap,
+            max_context=max_context,
+            cuda_graphs=cuda_graphs,
+            warm_ple=warm_ple,
         )
-        if (expert_host_mib or warm_experts) and (
-            backend != "cuda" or not snapshot.is_official(directory)
-        ):
-            raise ValueError(
-                "--expert-host-mib and --warm-experts are for official Qwen4 BF16 on CUDA"
-            )
-        self.tokenizer = snapshot.tokenizer(directory)
-        if backend == "cuda":
-            hybrid = snapshot.is_qwen4(directory)
-            official = snapshot.is_official(directory)
-            if hybrid and not (official or snapshot.is_w4(directory)):
-                raise ValueError("CUDA requires Qwen4-35B-A3B-4bit or official BF16")
-            if expert_overlap and not warm_experts:
-                raise ValueError("--expert-overlap requires --warm-experts on CUDA")
-            if (
-                projections not in (None, "off")
-                or (not official and expert_cache_mib is not None)
-                or expert_prefetch
-            ):
-                raise ValueError(
-                    "Use --expert-cache-mib only for official CUDA BF16. Prefetch and projection fusion require MLX"
-                )
-            if hybrid:
-                from kazebox.cuda.model import Qwen4Cuda
-
-                network = Qwen4Cuda(
-                    directory,
-                    max_context=max_context,
-                    graphs=cuda_graphs,
-                    warm_ple=warm_ple,
-                    expert_cache_mib=expert_cache_mib,
-                    expert_host_mib=expert_host_mib,
-                    warm_experts=warm_experts,
-                    expert_overlap=expert_overlap,
-                )
-            else:
-                from kazebox.cuda.qwen3 import Qwen3Cuda
-
-                network = Qwen3Cuda(directory, max_context=max_context, graphs=cuda_graphs)
-            self.model_id = network.model_id
-        elif snapshot.is_official(directory):
-            raise ValueError("Official Qwen4 BF16 requires --backend cuda")
-        elif snapshot.is_qwen4(directory):
-            from kazebox.models.qwen4 import Qwen4
-
-            if backend not in (
-                None,
-                "mlx-hybrid",
-                "mlx-native",
-                "mlx-replay",
-            ) or projections not in (
-                None,
-                "off",
-            ):
-                raise ValueError(
-                    "Use mlx-hybrid, mlx-replay or mlx-native without Qwen3 projection fusion"
-                )
-            if backend == "mlx-native" and limits.get("enable_prefix_caching", True):
-                raise ValueError("mlx-native requires enable_prefix_caching=False")
-            network = Qwen4.load(
-                directory,
-                stable=backend in (None, "mlx-hybrid"),
-                replay=backend == "mlx-replay",
-                expert_cache_mib=expert_cache_mib,
-                expert_prefetch=expert_prefetch,
-                expert_overlap=expert_overlap,
-                max_context=max_context,
-            )
-            self.model_id = network.model_id
-        else:
-            from kazebox.backends.metal import MetalOps
-            from kazebox.models.qwen3 import Qwen3
-
-            if max_context is not None:
-                raise ValueError("Configurable max_context requires Qwen4")
-            if expert_cache_mib is not None or expert_prefetch or expert_overlap:
-                raise ValueError("Expert streaming requires Qwen4")
-            backend = backend or "metal"
-            network = Qwen3.load(
-                directory,
-                MetalOps(mode=backend),
-                projections=(projections or "decode") if backend == "metal" else "off",
-            )
-            self.model_id = "Qwen3-4B"
+        self.model_id = network.model_id
         try:
             self.engine = LLMEngine(network, **limits)
         except BaseException:

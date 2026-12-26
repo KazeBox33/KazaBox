@@ -9,6 +9,7 @@ from pathlib import Path
 
 from tokenizers import Tokenizer
 
+QWEN3 = "Qwen3-4B"
 REPO = "Qwen/Qwen3-4B-MLX-4bit"
 REVISION = "52a5ab34fa604bc8af6d3ce0cac0cab10b7eb495"
 SHA256 = {
@@ -107,74 +108,77 @@ def _config(directory: Path):
     return json.loads(path.read_text()) if path.is_file() and path.stat().st_size else {}
 
 
+# One row per supported checkpoint: repo, revision, manifest and local path override.
+_CHECKPOINTS = {
+    QWEN3: (REPO, REVISION, SHA256, "KAZEBOX_MODEL"),
+    QWEN4: (Q4_REPO, Q4_REVISION, Q4_SHA256, "KAZEBOX_QWEN4_MODEL"),
+    QWEN4_W4: (W4_REPO, W4_REVISION, W4_SHA256, "KAZEBOX_QWEN4_W4_MODEL"),
+    QWEN4_BF16: (BF16_REPO, BF16_REVISION, BF16_SHA256, "KAZEBOX_QWEN4_BF16_MODEL"),
+}
+
+
+def variant(directory: Path) -> str:
+    config = _config(directory)
+    if config.get("model_type") != "qwen4_moe":
+        return QWEN3
+    quant = config.get("quantization")
+    if quant == {"group_size": 64, "bits": 4, "mode": "affine"}:
+        return QWEN4_W4
+    if (
+        quant is None
+        and config.get("quantization_config") is None
+        and config.get("text_config", {}).get("split_ngram_parts") == 128
+    ):
+        return QWEN4_BF16
+    return QWEN4
+
+
 def is_qwen4(directory: Path) -> bool:
-    return _config(directory).get("model_type") == "qwen4_moe"
+    return variant(directory) != QWEN3
 
 
 def is_w4(directory: Path) -> bool:
-    config = _config(directory)
-    return config.get("model_type") == "qwen4_moe" and config.get("quantization") == {
-        "group_size": 64,
-        "bits": 4,
-        "mode": "affine",
-    }
+    return variant(directory) == QWEN4_W4
 
 
 def is_official(directory: Path) -> bool:
-    config = _config(directory)
-    return (
-        config.get("model_type") == "qwen4_moe"
-        and config.get("quantization") is None
-        and config.get("quantization_config") is None
-        and config.get("text_config", {}).get("split_ngram_parts") == 128
-    )
+    return variant(directory) == QWEN4_BF16
 
 
 def checkpoint(directory: Path):
-    if is_official(directory):
-        return BF16_REPO, BF16_REVISION, BF16_SHA256
-    if is_w4(directory):
-        return W4_REPO, W4_REVISION, W4_SHA256
-    if is_qwen4(directory):
-        return Q4_REPO, Q4_REVISION, Q4_SHA256
-    return REPO, REVISION, SHA256
+    return _CHECKPOINTS[variant(directory)][:3]
 
 
 def resolve(path: str | Path | None = None) -> Path:
-    aliases = (
-        (QWEN4_BF16, BF16_REPO, BF16_REVISION, "KAZEBOX_QWEN4_BF16_MODEL", BF16_SHA256),
-        (QWEN4_W4, W4_REPO, W4_REVISION, "KAZEBOX_QWEN4_W4_MODEL", W4_SHA256),
-        (QWEN4, Q4_REPO, Q4_REVISION, "KAZEBOX_QWEN4_MODEL", Q4_SHA256),
+    alias = next(
+        (name for name, (repo, *_) in _CHECKPOINTS.items() if str(path) in (name, repo)), None
     )
-    selected = next((entry for entry in aliases if str(path) in entry[:2]), None)
-    if selected:
-        name, repo, revision, env, hashes = selected
+    qwen4_alias = alias not in (None, QWEN3)
+    repo, revision, hashes, env = _CHECKPOINTS[alias or QWEN3]
+    if path is None or alias is not None:
         path = os.environ.get(env)
-        local = Path("weights") / name
-        if not path and local.is_dir():
+    if qwen4_alias and not path:
+        local = Path("weights") / alias
+        if local.is_dir():
             path = local
-    else:
-        repo, revision, env, hashes = REPO, REVISION, "KAZEBOX_MODEL", SHA256
-        if path is None or str(path) in ("Qwen3-4B", REPO):
-            path = os.environ.get(env)
     if path is None:
         root = Path(os.environ.get("XDG_CACHE_HOME", "~/.cache"))
         home = Path(os.environ.get("HF_HOME", root / "huggingface"))
         hub = Path(os.environ.get("HF_HUB_CACHE", home / "hub"))
         path = hub / ("models--" + repo.replace("/", "--")) / "snapshots" / revision
     directory = Path(path).expanduser().resolve()
-    if selected is None and is_qwen4(directory):
-        repo, revision, hashes = checkpoint(directory)
-        env = next(entry[3] for entry in aliases if entry[1] == repo)
+    actual = variant(directory)
+    if not qwen4_alias:
+        repo, revision, hashes, env = _CHECKPOINTS[actual]
     missing = [name for name in hashes if not (directory / name).is_file()]
     if missing:
         raise FileNotFoundError(
             f"Missing {', '.join(missing)} in {directory}. "
             f"Set {env} or run: hf download {repo} --revision {revision}"
         )
-    if selected and not is_qwen4(directory):
+    if qwen4_alias and actual == QWEN3:
         raise ValueError(f"Expected a Qwen4 checkpoint in {directory}")
-    if selected and checkpoint(directory)[0] != repo:
+    if qwen4_alias and alias != actual:
         raise ValueError("Qwen4 alias does not match the model quantization")
     return directory
 

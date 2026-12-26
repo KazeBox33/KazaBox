@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from itertools import count
 
 from kazebox.batch import Request
-from kazebox.capacity import KvBudget, block_bytes, profile_budget
 from kazebox.scheduler import Scheduler
 
 
@@ -61,25 +60,11 @@ class LLMEngine:
         if any(type(n) is not int or n < 1 for n in limits):
             raise ValueError("Request, token and block limits must be positive integers")
         self.model = model
-        if hasattr(model, "make_runtime"):
-            self.runner, self.budget, self.blocks = model.make_runtime(
-                max_num_seqs, max_num_batched_tokens, max_blocks, enable_prefix_caching
-            )
-        else:
-            from kazebox.block_manager import BlockManager
-            from kazebox.model_runner import ModelRunner
-
-            if not model.page_pools:
-                raise ValueError(
-                    "LLMEngine requires a paged backend; use batch_generate for dense MLX"
-                )
-            self.runner = ModelRunner(model, enable_async_decode)
-            self.budget = (
-                profile_budget(model, max_num_seqs, max_num_batched_tokens)
-                if max_blocks is None
-                else KvBudget(max_blocks, block_bytes(model.shape))
-            )
-            self.blocks = BlockManager(model, self.budget.max_blocks, enable_prefix_caching)
+        self.runner, self.budget, self.blocks = model.make_runtime(
+            max_num_seqs, max_num_batched_tokens, max_blocks, enable_prefix_caching
+        )
+        if not enable_async_decode:
+            self.runner.async_decode = False
         self.scheduler = Scheduler(self.blocks, max_num_seqs, max_num_batched_tokens)
         self._ids = count()
 

@@ -3,6 +3,14 @@
 from dataclasses import dataclass
 
 
+def recurrent_bytes(*, indexed):
+    """State for one sequence, independent of context length, on both backends."""
+    delta = 30 * (32 * 128 * 128 * 4 + 3 * 8192 * 2)  # FP32 matrix + BF16 convolution
+    ple = 9 * 8192 * 2
+    index_tail = 10 * 3 * 128 * 2 if indexed else 0
+    return delta + ple + index_tail
+
+
 @dataclass(frozen=True)
 class Shape:
     # Deployment limit, not the checkpoint's advertised window.

@@ -1,10 +1,25 @@
-"""Size a lazy BF16 KV pool once, before admitting requests on a Mac."""
+"""Admission budgets shared by the scheduler and backend-specific storage."""
 
 from dataclasses import dataclass
 
 import psutil
 
-from kazebox.scheduler import PAGE_SIZE
+from kazebox.scheduler import PAGE_SIZE, blocks
+
+
+@dataclass(frozen=True)
+class SessionBudget:
+    """A live slot or reusable prefix owns a complete model state, not just KV."""
+
+    max_blocks: int
+    sequences: int
+    prefix_slots: int
+    context: int
+
+    @property
+    def prefix_limit(self):
+        # Never pin several full long contexts just to reuse the system prompt.
+        return min(self.context, 16384)
 
 
 def block_bytes(shape):
@@ -31,7 +46,7 @@ def estimate_budget(shape, sequences, *, available, workspace, reserve):
     count = (available - workspace - reserve) // (2 * unit)
     if count < 1:
         raise ValueError("Insufficient memory for KV cache after warmup and safety reserve")
-    limit = sequences * ((shape.limit + PAGE_SIZE - 1) // PAGE_SIZE)
+    limit = sequences * blocks(shape.limit)
     return KvBudget(min(limit, count), unit, available, workspace, reserve)
 
 

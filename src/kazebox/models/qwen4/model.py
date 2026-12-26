@@ -11,11 +11,11 @@ from kazebox.memory.policy import plan_cache, staging_bytes
 from kazebox.memory.tier import ExpertTier
 from kazebox.snapshot import Q4_REVISION, QWEN4, W4_REVISION, is_w4
 
+from . import runtime
 from .blocks import Mixer, MoE
 from .delta import DeltaNet
 from .ple import PLE, open_table
 from .qsa import QSA, DecodeState
-from .runtime import HybridBudget, make_runtime
 from .state import Checkpoint, SessionState
 from .verify import verifying
 from .weights import Reader, Shape
@@ -92,7 +92,6 @@ def _row(layer, i):
 
 
 class Qwen4:
-    make_runtime = make_runtime
     model_id = QWEN4
     chunk_size = 128
     prefill_span = 4096
@@ -101,6 +100,9 @@ class Qwen4:
     max_num_seqs = 2
     replay = False
     eos_token_ids = frozenset((Shape.eos, Shape.boundary))
+
+    def make_runtime(self, sequences, tokens, max_blocks, enable_prefix_caching):
+        return runtime.make_runtime(self, sequences, tokens, max_blocks, enable_prefix_caching)
 
     @classmethod
     def load(
@@ -179,7 +181,7 @@ class Qwen4:
         layouts = [layer.moe.parts for layer in self.layers]
         widths = [sum(t.stride for t in parts) for parts in layouts]
         # Leave room for all live sessions and two stable prefix snapshots.
-        sessions = HybridBudget(
+        sessions = runtime.HybridBudget(
             self.session_limit * ((self.shape.limit + 127) // 128),
             self.session_limit,
             2 if self.stable or self.replay else 0,
@@ -286,7 +288,9 @@ class Qwen4:
         scores = self._run_prompts(prompts)
         # A failed read or evaluation leaves all sessions at their original offsets.
         mx.eval(
-            [p.layers for p in prompts], [p.window for p in prompts], [s for s in scores if s is not None]
+            [p.layers for p in prompts],
+            [p.window for p in prompts],
+            [s for s in scores if s is not None],
         )
         for state, ids, p in zip(states, tokens, prompts, strict=True):
             state.current = Checkpoint(
@@ -312,7 +316,9 @@ class Qwen4:
                 if i == 1:
                     for j, row in enumerate(p.rows, span.start):
                         seq = (*p.history, *row)
-                        blocks[j], p.window = self.ple(blocks[j], np.array([seq], np.int64), p.window)
+                        blocks[j], p.window = self.ple(
+                            blocks[j], np.array([seq], np.int64), p.window
+                        )
                         p.history = seq[-2:]
                 blocks[span], p.layers[i] = layer.attend_chunks(blocks[span], p.layers[i])
             # All routes for this layer are now known. Read each missing expert once.

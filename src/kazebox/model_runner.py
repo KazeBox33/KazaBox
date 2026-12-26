@@ -1,4 +1,4 @@
-"""Turn one scheduler plan into model calls; no queue policy lives here."""
+"""Metal Qwen3 execution and MLX sampling shared with Qwen4."""
 
 import mlx.core as mx
 
@@ -17,6 +17,15 @@ def sample(scores, requests):
             for row, r in zip(scores, requests, strict=True)
         ]
     )
+
+
+def sample_prefill(request, scores):
+    """Intermediate chunks update the cache but must not consume a sample."""
+    if scores is None:
+        return None
+    token = sample(scores[None], [request])
+    request.kv_cache.evaluate(token)
+    return token.item()
 
 
 class ModelRunner:
@@ -63,16 +72,8 @@ class ModelRunner:
             self.pending = view, ahead
         return tokens.tolist()
 
-    def prefill(self, request, count):
-        scores = request.forward_chunk(count)
-        if scores is None:
-            return None
-        token = sample(scores[None], [request])
-        request.kv_cache.evaluate(token)
-        return token.item()
-
     def packed(self, plan):
-        jobs = [(r, 1) for r in plan.decode] + plan.prefill
+        jobs = plan.jobs()
         cache = PackedKvCache([r.kv_cache for r, _ in jobs])
         rows = [r.tokens[r.offset : r.offset + n] for r, n in jobs]
         scores = self.model.forward_batch(rows, cache)
@@ -93,4 +94,5 @@ class ModelRunner:
             for request, token in zip(plan.decode, predictions, strict=True):
                 yield request, 1, token
         for request, count in plan.prefill:
-            yield request, count, self.prefill(request, count)
+            scores = request.forward_chunk(count)
+            yield request, count, sample_prefill(request, scores)

@@ -12,6 +12,8 @@ from kazebox.models.weights import Weights
 
 
 class Qwen3:
+    model_id = "Qwen3-4B"
+
     def __init__(self, weights: Weights, ops=None, *, fuse_prefill=False):
         self.weights = weights
         self.fuse_prefill = fuse_prefill
@@ -34,6 +36,21 @@ class Qwen3:
             raise ValueError("Expected projections=off, decode or all")
         weights = Weights.load(directory, fuse_projections=projections != "off")
         return cls(weights, ops, fuse_prefill=projections == "all")
+
+    def make_runtime(self, sequences, tokens, max_blocks, enable_prefix_caching):
+        from kazebox.block_manager import BlockManager
+        from kazebox.capacity import KvBudget, block_bytes, profile_budget
+        from kazebox.model_runner import ModelRunner
+
+        if not self.page_pools:
+            raise ValueError("LLMEngine requires a paged backend; use batch_generate for dense MLX")
+        budget = (
+            profile_budget(self, sequences, tokens)
+            if max_blocks is None
+            else KvBudget(max_blocks, block_bytes(self.shape))
+        )
+        blocks = BlockManager(self, budget.max_blocks, enable_prefix_caching)
+        return ModelRunner(self), budget, blocks
 
     def create_kv_cache(self, capacity: int | None = None) -> SessionState:
         state = SessionState(self.shape, self.shape.limit if capacity is None else capacity)
