@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="160" height="160"
+     role="img" aria-labelledby="title desc">
+  <title id="title">KazeBox · 风匣</title>
+  <desc id="desc">蓝色匣体与两道向上展开的青色气流组成字母 K。</desc>
+  <defs>
+    <linearGradient id="spine" x1="0" y1="0" x2="0.2" y2="1">
+      <stop stop-color="#428bff"/>
+      <stop offset="1" stop-color="#2351d9"/>
+    </linearGradient>
+    <linearGradient id="wind" x1="0" y1="1" x2="1" y2="0">
+      <stop stop-color="#018d99"/>
+      <stop offset="1" stop-color="#10cba2"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#spine)" d="M13 48Q13 41 19 38L45 23V137L19 122Q13 119 13 112Z"/>
+  <path fill="#41ddbc" d="M54 18 74 6Q80 2 86 6L106 18Q88 40 54 52Z"/>
+  <path fill="url(#wind)" d="M54 62Q92 49 114 23L143 40Q147 42 144 46Q111 86 54 104Z"/>
+  <path fill="#3c8bff" d="M54 114Q72 108 92 98L143 116Q148 118 143 121L86 154Q80 158 74 154L54 142Z"/>
+  <path fill="#2956dc" d="M54 114 115 137 86 154Q80 158 74 154L54 142Z"/>
+</svg>

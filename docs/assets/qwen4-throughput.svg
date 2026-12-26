@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 354" width="820" height="354"
+     role="img" aria-labelledby="title desc">
+  <title id="title">RTX 4090 D · Qwen4-35B-A3B 量化部署总吞吐</title>
+  <desc id="desc">每路输入 128、输出 200 个 token。并发数依次为 1、2、4、8、16。
+    KazeBox W4：208.4、348.9、543.9、739.9、849.1 tok/s。
+    Strata Compact v3：182.8、272.9、389.6、492.2、577.5 tok/s。</desc>
+  <style>
+    text { font: 17px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #475569 }
+    .bg { fill: #f6f8fa }
+    .grid { fill: none; stroke: #d8dee5 }
+    .kb { color: #007d70 }
+    .st { color: #365ac0 }
+    .kb text, .st text { fill: currentColor; font-weight: 600; paint-order: stroke; stroke: #f6f8fa; stroke-width: 5 }
+    .series { fill: none; stroke: currentColor; stroke-width: 3.5; stroke-linejoin: round }
+    .st .series { stroke-dasharray: 8 5 }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #c3ccd8 }
+      .bg { fill: #161b22 }
+      .grid { stroke: #323d49 }
+      .kb { color: #50dfbd }
+      .st { color: #8dacff }
+      .kb text, .st text { stroke: #161b22 }
+    }
+  </style>
+  <rect width="820" height="354" rx="8" class="bg"/>
+  <text x="24" y="35">总吞吐 (tok/s)</text>
+  <path class="grid" d="M68 104H790 M68 154H790 M68 204H790 M68 254H790 M68 304H790"/>
+  <g text-anchor="end">
+    <text x="55" y="110">800</text>
+    <text x="55" y="160">600</text>
+    <text x="55" y="210">400</text>
+    <text x="55" y="260">200</text>
+    <text x="55" y="310">0</text>
+  </g>
+  <g text-anchor="middle">
+    <text x="108" y="336">1 路</text>
+    <text x="264" y="336">2 路</text>
+    <text x="420" y="336">4 路</text>
+    <text x="576" y="336">8 路</text>
+    <text x="732" y="336">16 路</text>
+  </g>
+  <!-- docs/cuda-benchmark.md: 128 to 200 tokens, y = 304 - throughput / 4. -->
+  <g class="kb" fill="currentColor">
+    <path class="series" d="M399 29H439"/>
+    <circle cx="419" cy="29" r="5"/>
+    <text x="450" y="35">KazeBox W4</text>
+    <path class="series" d="M108 251.9 264 216.8 420 168 576 119 732 91.7"/>
+    <circle cx="108" cy="251.9" r="3"/>
+    <circle cx="264" cy="216.8" r="5.5"/>
+    <circle cx="420" cy="168" r="5.5"/>
+    <circle cx="576" cy="119" r="5.5"/>
+    <circle cx="732" cy="91.7" r="5.5"/>
+    <g text-anchor="middle">
+      <text x="108" y="235">208.4</text>
+      <text x="264" y="200">348.9</text>
+      <text x="420" y="151">543.9</text>
+      <text x="576" y="102">739.9</text>
+      <text x="732" y="75">849.1</text>
+    </g>
+  </g>
+  <g class="st" fill="currentColor">
+    <path class="series" d="M580 29H620"/>
+    <path d="M600 23l6 6-6 6-6-6Z"/>
+    <text x="631" y="35">Strata Compact v3</text>
+    <path class="series" d="M108 258.3 264 235.8 420 206.6 576 181 732 159.6"/>
+    <path d="M108 255.3l3 3-3 3-3-3Z M264 229.8l6 6-6 6-6-6Z M420 200.6l6 6-6 6-6-6Z
+             M576 175l6 6-6 6-6-6Z M732 153.6l6 6-6 6-6-6Z"/>
+    <g text-anchor="middle">
+      <text x="108" y="284">182.8</text>
+      <text x="264" y="262">272.9</text>
+      <text x="420" y="233">389.6</text>
+      <text x="576" y="207">492.2</text>
+      <text x="732" y="186">577.5</text>
+    </g>
+  </g>
+</svg>
